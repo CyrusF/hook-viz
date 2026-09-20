@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>Label</key><string>dev.hookviz.agent</string>
+    <key>BundleProgram</key><string>Contents/Library/LoginItems/Hook Viz Agent.app/Contents/MacOS/HookAgent</string>
+    <key>MachServices</key><dict><key>dev.hookviz.agent</key><true/></dict>
+    <key>AssociatedBundleIdentifiers</key><array><string>dev.hookviz.app</string><string>dev.hookviz.agent</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>

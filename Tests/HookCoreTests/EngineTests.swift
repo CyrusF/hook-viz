@@ -1,0 +1,288 @@
+import XCTest
+import Darwin
+@testable import HookCore
+
+final class EngineTests: XCTestCase {
+    var root: URL!
+    var engine: Engine!
+    let single = #"{"theme":"keep","big":9223372036854775807,"hooks":{"PreToolUse":[{"matcher":"Bash","custom":"retained","hooks":[{"type":"command","command":"echo hello","timeout":30,"extra":true}]}]}}"#
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("hookviz-tests-" + UUID().uuidString)
+        engine = try Engine(root: root.appendingPathComponent("db"), home: root, discover: false)
+        let response = try engine.perform(Request("autoFileLock", enabled: false))
+        XCTAssertNil(response.error, response.error ?? "")
+    }
+    override func tearDownWithError() throws {
+        if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+            for case let file as URL in enumerator { if let flags = try? FileAccess.flags(file.path), flags & UInt32(UF_IMMUTABLE) != 0 { try FileAccess.setFlags(file.path, flags & ~UInt32(UF_IMMUTABLE)) } }
+        }
+        engine = nil; try FileManager.default.removeItem(at: root)
+    }
+    @discardableResult func source(_ text: String? = nil, name: String = "settings.json", product: Product = .claude) throws -> Source {
+        let source = Source(path: root.appendingPathComponent(name).path, products: [product], scope: "测试")
+        try Data((text ?? single).utf8).write(to: URL(fileURLWithPath: source.path))
+        engine.add(source); try engine.store.save(engine.state); try engine.scan(); return source
+    }
+    @discardableResult func act(_ action: String, id: String? = nil, text: String? = nil, enabled: Bool? = nil) throws -> Snapshot {
+        let response = try engine.perform(Request(action, id: id, text: text, enabled: enabled))
+        XCTAssertNil(response.error, response.error ?? ""); return response
+    }
+    func disk(_ source: Source) throws -> [Hook] { try Configuration(data: Data(contentsOf: URL(fileURLWithPath: source.path)), format: source.format, sourceID: source.id).entries() }
+    func testFirstScanDoesNotWriteAndJSONRoundTripPreservesUnknownFields() throws {
+        let s = try source(); XCTAssertEqual(try String(contentsOfFile: s.path), single)
+        let id = engine.state.hooks[0].id
+        try act("disable", id: id); XCTAssertEqual(try disk(s).count, 0)
+        let json = try Codec.decode(JSONValue.self, Data(contentsOf: URL(fileURLWithPath: s.path)))
+        XCTAssertEqual(json["theme"], .string("keep")); XCTAssertEqual(json["big"], .integer(Int64.max))
+        try act("enable", id: id)
+        let hooks = try disk(s); XCTAssertEqual(hooks.count, 1); XCTAssertEqual(hooks[0].group["custom"], .string("retained")); XCTAssertEqual(hooks[0].handler["extra"], .bool(true))
+    }
+    func testTraeEditionsUseBundleDataDirectoriesAndDeduplicateSharedSources() throws {
+        let applications = root.appendingPathComponent("Applications")
+        for (name, folder) in [("Trae CN", ".trae-cn"), ("TRAE SOLO CN", ".trae-cn"), ("TraeCode", ".trae"), ("TraeWork", ".trae-work")] {
+            let contents = applications.appendingPathComponent(name + ".app/Contents")
+            try FileManager.default.createDirectory(at: contents.appendingPathComponent("Resources/app"), withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": "test." + name.replacingOccurrences(of: " ", with: ""), "CFBundleShortVersionString": "1.0"]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+            try Data("{\"appVersion\":\"3.5.91\",\"dataFolderName\":\"\(folder)\"}".utf8).write(to: contents.appendingPathComponent("Resources/app/product.json"))
+        }
+        let clients = Discovery.clients(applications: [applications])
+        XCTAssertEqual(clients.count, 4)
+        XCTAssertTrue(clients.allSatisfy { $0.version == "3.5.91" })
+        let sources = Discovery.globals(home: root, applications: [applications])
+        for folder in [".trae-cn", ".trae", ".trae-work"] {
+            XCTAssertEqual(sources.filter { $0.path == root.appendingPathComponent(folder + "/hooks.json").path }.count, 1)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(".trae-cn/hooks.json").path))
+    }
+    func testDuplicateHooksCanBeDisabledIndependently() throws {
+        let text = #"{"hooks":{"Stop":[{"hooks":[{"command":"echo same"},{"command":"echo same"}]}]}}"#
+        let s = try source(text); let id = engine.state.hooks[1].id
+        try act("disable", id: id); try engine.scan()
+        XCTAssertEqual(try disk(s).count, 1)
+        XCTAssertEqual(engine.state.hooks.filter { $0.status == .enabled }.count, 1)
+        try act("enable", id: id); try engine.scan(); XCTAssertEqual(try disk(s).count, 2)
+    }
+    func testTOMLRetainsTypedUnrelatedValues() throws {
+        let toml = """
+        model = "keep"
+        birthday = 1979-05-27T07:32:00Z
+        [features]
+        special = true
+        [[hooks.PreToolUse]]
+        matcher = "Bash"
+        [[hooks.PreToolUse.hooks]]
+        type = "command"
+        command = "echo hello"
+        timeout = 30
+        [unrelated]
+        numbers = [1, 2, 3]
+        [hooks.state."/example/hooks.json:pre_tool_use:0:0"]
+        trusted_hash = "original-trust"
+        """
+        let s = try source(toml, name: "config.toml", product: .codex)
+        let id = engine.state.hooks[0].id
+        try act("disable", id: id); XCTAssertEqual(try disk(s).count, 0)
+        try act("enable", id: id); XCTAssertEqual(try disk(s).count, 1)
+        let contents = try String(contentsOfFile: s.path)
+        XCTAssertTrue(contents.contains("1979-05-27T07:32:00Z")); XCTAssertTrue(contents.contains("special = true")); XCTAssertTrue(contents.contains("[unrelated]"))
+        XCTAssertTrue(contents.contains("original-trust"))
+    }
+    func testCodexTrustMetadataAloneIsNotAnEvent() throws {
+        let s = try source("[hooks.state.\"source:stop:0:0\"]\ntrusted_hash = \"abc\"\n", name: "config.toml", product: .codex)
+        XCTAssertNil(engine.state.sources[0].error); XCTAssertTrue(try disk(s).isEmpty)
+    }
+    func testReviewLockQuarantinesAdditionAndSurvivesRestart() throws {
+        let s = try source(); try act("reviewLock", id: s.id, enabled: true)
+        let changed = single.replacingOccurrences(of: "echo hello", with: "echo changed")
+        try Data(changed.utf8).write(to: URL(fileURLWithPath: s.path), options: .atomic)
+        var notifications = [String](); engine.onPending = { id, _ in notifications.append(id) }
+        try engine.scan(); XCTAssertEqual(try disk(s).count, 0)
+        XCTAssertEqual(notifications.count, 1)
+        let pending = try XCTUnwrap(engine.state.hooks.first { $0.status == .pending }); XCTAssertNotNil(pending.previous)
+        engine = try Engine(root: root.appendingPathComponent("db"), home: root, discover: false)
+        try engine.scan(); XCTAssertEqual(try disk(s).count, 0)
+        try act("approve", id: pending.id); XCTAssertEqual(try disk(s).first?.command, "echo changed")
+    }
+    func testImportRemainsPendingWithoutTouchingLockedFile() throws {
+        let s = try source(); try act("configLock", id: s.id, enabled: true)
+        let original = try Data(contentsOf: URL(fileURLWithPath: s.path))
+        try act("import", id: s.id, text: single.replacingOccurrences(of: "hello", with: "imported"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: s.path)), original)
+        let hook = try XCTUnwrap(engine.state.hooks.first { $0.status == .pending })
+        try act("approve", id: hook.id); XCTAssertEqual(try disk(s).count, 2)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+    }
+    func testUchgPreventsWriteRenameDeleteAndAppRelocks() throws {
+        let s = try source(); try act("configLock", id: s.id, enabled: true)
+        XCTAssertThrowsError(try Data("bad".utf8).write(to: URL(fileURLWithPath: s.path)))
+        XCTAssertThrowsError(try Data("bad".utf8).write(to: URL(fileURLWithPath: s.path), options: .atomic))
+        XCTAssertThrowsError(try FileManager.default.removeItem(atPath: s.path))
+        try act("disable", id: engine.state.hooks[0].id)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        try act("stopProtection")
+        XCTAssertEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+    }
+    func testExistingUserLockIsNeverTakenOrRemoved() throws {
+        let s = try source(); try FileAccess.setFlags(s.path, UInt32(UF_IMMUTABLE | UF_HIDDEN))
+        let response = try engine.perform(Request("configLock", id: s.id, enabled: true)); XCTAssertNotNil(response.error)
+        try act("stopProtection")
+        XCTAssertEqual(try FileAccess.flags(s.path), UInt32(UF_IMMUTABLE | UF_HIDDEN))
+        let result = try engine.perform(Request("disable", id: engine.state.hooks[0].id)); XCTAssertNotNil(result.error)
+        XCTAssertEqual(try disk(s).count, 1)
+    }
+    func testOtherFlagsSurviveLockAndUnlock() throws {
+        let s = try source(); try FileAccess.setFlags(s.path, UInt32(UF_HIDDEN))
+        try act("configLock", id: s.id, enabled: true)
+        try act("disable", id: engine.state.hooks[0].id)
+        try act("configLock", id: s.id, enabled: false)
+        XCTAssertEqual(try FileAccess.flags(s.path), UInt32(UF_HIDDEN))
+    }
+    func testScriptChangesQuarantineAndReapprovalChecksLatestHash() throws {
+        let script = root.appendingPathComponent("hook.sh"); try Data("echo one".utf8).write(to: script)
+        let payload = #"{"hooks":{"Stop":[{"hooks":[{"command":"bash SCRIPT"}]}]}}"#.replacingOccurrences(of: "SCRIPT", with: script.path)
+        let s = try source(payload); try act("reviewLock", id: s.id, enabled: true)
+        try act("configLock", id: s.id, enabled: true)
+        try Data("echo two".utf8).write(to: script); try engine.scan()
+        let hook = try XCTUnwrap(engine.state.hooks.first { $0.status == .pending })
+        XCTAssertEqual(try disk(s).count, 0); XCTAssertNotEqual(hook.scripts, hook.scriptChanges)
+        try Data("echo three".utf8).write(to: script)
+        let result = try engine.perform(Request("approve", id: hook.id)); XCTAssertNotNil(result.error)
+        XCTAssertEqual(try disk(s).count, 0)
+        try act("approve", id: hook.id); XCTAssertEqual(try disk(s).count, 1)
+    }
+    func testMalformedFileNotOverwrittenAndFailureVisible() throws {
+        let s = try source(); try Data("{partial".utf8).write(to: URL(fileURLWithPath: s.path))
+        try engine.scan(); XCTAssertNotNil(engine.state.sources[0].error); XCTAssertEqual(try String(contentsOfFile: s.path), "{partial")
+        let response = try engine.perform(Request("disable", id: engine.state.hooks[0].id)); XCTAssertNotNil(response.error)
+        XCTAssertEqual(try String(contentsOfFile: s.path), "{partial")
+    }
+    func testCrashJournalRestoresBeforeAndOriginalLock() throws {
+        let s = try source(); try act("configLock", id: s.id, enabled: true)
+        let before = try Data(contentsOf: URL(fileURLWithPath: s.path)), after = Data("{\"hooks\":{}}".utf8)
+        let journal = WriteJournal(id: UUID().uuidString, sourceID: s.id, path: s.path, before: before, after: after, originalFlags: UInt32(UF_IMMUTABLE), relock: true, stage: "written")
+        try engine.store.journal(journal)
+        try FileAccess.setFlags(s.path, 0); try FileAccess.replace(s.path, data: after)
+        engine = try Engine(root: root.appendingPathComponent("db"), home: root, discover: false)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: s.path)), before)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        XCTAssertTrue(try engine.store.journals().isEmpty)
+    }
+    func testCrashRecoveryDoesNotOverwriteConcurrentEdit() throws {
+        let s = try source(); let before = try Data(contentsOf: URL(fileURLWithPath: s.path))
+        let journal = WriteJournal(id: UUID().uuidString, sourceID: s.id, path: s.path, before: before, after: Data("{}".utf8), originalFlags: 0, relock: true, stage: "unlocked")
+        try engine.store.journal(journal); try Data("external".utf8).write(to: URL(fileURLWithPath: s.path))
+        XCTAssertThrowsError(try engine.recover()); XCTAssertEqual(try String(contentsOfFile: s.path), "external")
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+    }
+    func testReadOnlySourcesCannotBeChanged() throws {
+        let path = root.appendingPathComponent("plugin.json"); try Data(single.utf8).write(to: path)
+        let s = Source(path: path.path, products: [.claude], scope: "插件", readOnly: true)
+        engine.add(s); try engine.store.save(engine.state); try engine.scan()
+        XCTAssertEqual(engine.state.hooks[0].status, .observed)
+        XCTAssertNotNil(try engine.perform(Request("disable", id: engine.state.hooks[0].id)).error)
+        XCTAssertEqual(try String(contentsOf: path), single)
+    }
+    func testSharedSourceDeduplicatesByCanonicalPath() throws {
+        let s = try source()
+        engine.add(Source(path: s.path, products: [.trae], scope: "共享"))
+        XCTAssertEqual(engine.state.sources.count, 1); XCTAssertEqual(Set(engine.state.sources[0].products), [.trae, .claude])
+    }
+    func testGlobalSourceTitleIncludesFileName() {
+        let source = Source(path: root.appendingPathComponent(".codex/hooks.json").path, products: [.codex], scope: "全局")
+        XCTAssertEqual(source.title, "全局 · hooks.json")
+    }
+    func testFileLockDefaultsToEnabledForNewState() {
+        XCTAssertTrue(AppState().autoFileLockEnabled)
+    }
+    func testExecutionReportIsPersistedInSnapshot() throws {
+        let payload = #"{"app":"Codex","event":"PreToolUse","command":"echo hello"}"#
+        let snapshot = try act("reportExecution", text: payload)
+        XCTAssertEqual(snapshot.executions.count, 1)
+        XCTAssertEqual(snapshot.executions[0].app, "Codex")
+        XCTAssertEqual(snapshot.executions[0].event, "PreToolUse")
+        XCTAssertEqual(snapshot.executions[0].command, "echo hello")
+    }
+    func testProtectionModesAreMutuallyExclusive() throws {
+        let s = try source()
+        let invalid = try engine.perform(Request("protectionMode", id: s.id, mode: "unknown"))
+        XCTAssertNotNil(invalid.error)
+
+        var response = try engine.perform(Request("protectionMode", id: s.id, text: engine.state.sources[0].lastHash, mode: "review"))
+        XCTAssertNil(response.error)
+        XCTAssertTrue(response.state.sources[0].reviewLocked)
+        XCTAssertFalse(response.state.sources[0].configLocked)
+
+        response = try engine.perform(Request("protectionMode", id: s.id, mode: "file"))
+        XCTAssertNil(response.error)
+        XCTAssertFalse(response.state.sources[0].reviewLocked)
+        XCTAssertTrue(response.state.sources[0].configLocked)
+
+        response = try engine.perform(Request("protectionMode", id: s.id, mode: "off"))
+        XCTAssertNil(response.error)
+        XCTAssertFalse(response.state.sources[0].reviewLocked)
+        XCTAssertFalse(response.state.sources[0].configLocked)
+    }
+    func testRestoreStagesHooksAndPreservesBackup() throws {
+        let s = try source(); try act("disable", id: engine.state.hooks[0].id)
+        let backup = try XCTUnwrap(try engine.store.backups().first)
+        try act("restore", id: backup.id); XCTAssertTrue(try disk(s).isEmpty)
+        let pending = try XCTUnwrap(engine.state.hooks.first { $0.status == .pending })
+        try act("approve", id: pending.id); XCTAssertEqual(try disk(s).count, 1)
+    }
+    func testMissingSourceCreatedOnlyAfterApproval() throws {
+        let s = Source(path: root.appendingPathComponent("new/hooks.json").path, products: [.trae], scope: "测试")
+        engine.add(s); try engine.store.save(engine.state); try engine.scan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.path))
+        try act("import", id: s.id, text: single); XCTAssertFalse(FileManager.default.fileExists(atPath: s.path))
+        try act("approve", id: engine.state.hooks[0].id); XCTAssertEqual(try disk(s).count, 1)
+    }
+    func testManualFileLockCreatesAndLocksMissingEmptyConfiguration() throws {
+        let s = Source(path: root.appendingPathComponent("new/hooks.json").path, products: [.trae], scope: "全局")
+        engine.add(s); try engine.store.save(engine.state); try engine.scan()
+        var notices: [(String, String)] = []
+        engine.onNotice = { _, title, body in notices.append((title, body)) }
+
+        try act("configLock", id: s.id, enabled: true)
+
+        let managed = try XCTUnwrap(engine.state.sources.first { $0.id == s.id })
+        XCTAssertTrue(managed.exists)
+        XCTAssertTrue(managed.configLocked)
+        XCTAssertTrue(managed.actualLocked)
+        XCTAssertTrue(managed.ownsLock)
+        XCTAssertEqual(try disk(s).count, 0)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        XCTAssertEqual(notices.last?.0, "Hook Viz 正在修改 hooks.json 文件")
+        XCTAssertTrue(notices.last?.1.contains("已创建空白配置文件") == true)
+    }
+    func testStaleBaselineCannotApproveUnseenHooks() throws {
+        let s = try source(); let hash = try XCTUnwrap(engine.state.sources[0].lastHash)
+        try Data(single.replacingOccurrences(of: "hello", with: "unseen").utf8).write(to: URL(fileURLWithPath: s.path))
+        let response = try engine.perform(Request("reviewLock", id: s.id, text: hash, enabled: true))
+        XCTAssertNotNil(response.error); XCTAssertFalse(engine.state.sources[0].reviewLocked)
+    }
+    func testRemovingProjectRetainsDisabledAndPendingDefinitions() throws {
+        let project = root.appendingPathComponent("project"); try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try act("addProject", text: project.path)
+        let s = try XCTUnwrap(engine.state.sources.first { $0.products == [.codex] && $0.format == "json" })
+        try act("import", id: s.id, text: single)
+        let id = try XCTUnwrap(engine.state.hooks.first?.id)
+        try act("removeProject", text: project.path)
+        XCTAssertEqual(engine.state.hooks.first { $0.id == id }?.status, .pending)
+        XCTAssertFalse(try XCTUnwrap(engine.state.sources.first { $0.id == s.id }).watching)
+        XCTAssertNotNil(try engine.perform(Request("approve", id: id)).error)
+        try act("addProject", text: project.path); try act("approve", id: id)
+        XCTAssertEqual(try disk(s).count, 1)
+    }
+    func testEmergencyRecoveryHandlesConflictingJournalWithoutOverwritingFile() throws {
+        let s = try source(); try act("configLock", id: s.id, enabled: true)
+        let before = try Data(contentsOf: URL(fileURLWithPath: s.path))
+        try engine.store.journal(WriteJournal(id: "conflict", sourceID: s.id, path: s.path, before: before, after: Data("{}".utf8), originalFlags: UInt32(UF_IMMUTABLE), relock: true, stage: "unlocked"))
+        try FileAccess.setFlags(s.path, 0); try Data("external".utf8).write(to: URL(fileURLWithPath: s.path)); try FileAccess.setFlags(s.path, UInt32(UF_IMMUTABLE))
+        try EmergencyRecovery.unlockOwned(root: root.appendingPathComponent("db"))
+        XCTAssertEqual(try String(contentsOfFile: s.path), "external")
+        XCTAssertEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        XCTAssertTrue(try engine.store.journals().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("db/Recovery/conflict.json").path))
+    }
+}

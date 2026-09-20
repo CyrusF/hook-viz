@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>dev.hookviz.app</string>
+    <key>CFBundleName</key><string>Hook Viz</string>
+    <key>CFBundleDisplayName</key><string>Hook Viz</string>
+    <key>CFBundleExecutable</key><string>HookViz</string>
+    <key>CFBundleIconFile</key><string>HookViz.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSUserNotificationAlertStyle</key><string>alert</string>
+    <key>CFBundleURLTypes</key><array><dict>
+        <key>CFBundleURLName</key><string>dev.hookviz.review</string>
+        <key>CFBundleURLSchemes</key><array><string>hookviz</string></array>
+    </dict></array>
+</dict></plist>
