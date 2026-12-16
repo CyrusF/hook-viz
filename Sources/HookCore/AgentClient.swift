@@ -21,7 +21,7 @@ public final class AgentClient {
                 do { finish(.success(try Codec.decode(Snapshot.self, bytes))) }
                 catch { finish(.failure(error)) }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 30) { finish(.failure(HookError("后台响应超时；操作结果未知，请刷新状态后再操作"))) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 120) { finish(.failure(HookError("后台响应超时；操作结果未知，请刷新状态后再操作"))) }
         } catch { finish(.failure(error)) }
     }
 }

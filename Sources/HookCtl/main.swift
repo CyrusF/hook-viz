@@ -10,6 +10,12 @@ if args.first == "service-unregister" {
         try SMAppService.agent(plistName: "dev.hookviz.agent.plist").unregister()
         print("后台服务已注销；配置和文件锁保持不变。")
     } catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
+} else if args.first == "service-register" {
+    do {
+        let service = SMAppService.agent(plistName: "dev.hookviz.agent.plist")
+        try service.register()
+        print("后台服务已注册（状态：\(service.status.rawValue)）。")
+    } catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
 } else if args.first == "recover-unlock" {
     do {
         let lease = try WriterLease(root: AppPaths.data)

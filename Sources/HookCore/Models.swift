@@ -65,12 +65,14 @@ public struct Source: Codable, Identifiable, Equatable {
     public var exists = false
     public var lastHash: String?
     public var autoLockHandled: Bool?
+    public var requiresAdmin: Bool?
+    public var needsAdmin: Bool { requiresAdmin ?? false }
     public var title: String { scope + " · " + URL(fileURLWithPath: path).lastPathComponent }
     public var clientName: String { products.map(\.rawValue).joined(separator: " / ") }
-    public init(path: String, products: [Product], scope: String, readOnly: Bool = false) {
+    public init(path: String, products: [Product], scope: String, readOnly: Bool = false, requiresAdmin: Bool? = nil) {
         self.path = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.resolvingSymlinksInPath().path
         self.id = Codec.hash(Data(self.path.utf8)); self.products = products; self.scope = scope
-        self.format = path.hasSuffix(".toml") ? "toml" : "json"; self.readOnly = readOnly
+        self.format = path.hasSuffix(".toml") ? "toml" : "json"; self.readOnly = readOnly; self.requiresAdmin = requiresAdmin
     }
 }
 
@@ -175,7 +177,7 @@ public struct Snapshot: Codable {
     public var executions: [HookExecution]
     public var backups: [Backup]
     public var error: String?
-    public var agentVersion = "1.0.0"
+    public var agentVersion = "1.1.0"
     public init(state: AppState, events: [AuditEvent], executions: [HookExecution] = [], backups: [Backup], error: String? = nil) {
         self.state = state; self.events = events; self.executions = executions; self.backups = backups; self.error = error
     }

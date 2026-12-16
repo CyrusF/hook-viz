@@ -39,6 +39,11 @@ public enum Discovery {
         }
         return result
     }
+    public static let codexRequirementsPath = "/etc/codex/requirements.toml"
+    public static let codexRequirementsDefaultContent = "[features]\nhooks = true\n"
+    public static func systemSources() -> [Source] {
+        return [Source(path: codexRequirementsPath, products: [.codex], scope: "系统全局", requiresAdmin: FileAccess.requiresAdmin(codexRequirementsPath))]
+    }
     public static func readOnlySources(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [Source] {
         var result: [Source] = []
         for (directory, product) in [(".claude/plugins/cache", Product.claude), (".codex/plugins/cache", .codex)] {
@@ -51,7 +56,7 @@ public enum Discovery {
                 }
             }
         }
-        for (path, product) in [("/Library/Application Support/ClaudeCode/managed-settings.json", Product.claude), ("/etc/codex/managed_config.toml", .codex), ("/etc/codex/requirements.toml", .codex)] where FileManager.default.fileExists(atPath: path) {
+        for (path, product) in [("/Library/Application Support/ClaudeCode/managed-settings.json", Product.claude), ("/etc/codex/managed_config.toml", .codex)] where FileManager.default.fileExists(atPath: path) {
             result.append(Source(path: path, products: [product], scope: "组织策略 · 只读", readOnly: true))
         }
         return result

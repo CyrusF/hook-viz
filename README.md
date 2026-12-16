@@ -13,6 +13,12 @@ open 'dist/Hook Viz.app'
 
 默认生成本机架构的 Release `.app`，使用本地 ad-hoc 签名。正式分发给其他 Mac 时，用 `SIGNING_IDENTITY='Developer ID Application: …' bash scripts/build-app.sh` 签名并按 Apple 流程公证。此仓库不包含签名证书或自动发布流程。
 
+发布包可一次构建 Apple Silicon、Intel 和 Universal 三个版本：
+
+```sh
+bash scripts/package-releases.sh
+```
+
 本地 ad-hoc 构建更新后，macOS 可能把通知发送方视为新版本。若测试通知没有出现，请在 App 设置中重新点击“请求通知权限”；正式 Developer ID 签名不会随每次构建改变身份。
 
 1. 将 App 放到稳定位置（建议 `/Applications`）。首次打开会注册后台服务，并依次请求 Hook Viz 与 Hook Viz Agent 的通知权限；若系统要求，仍需在“登录项与扩展”中允许后台运行。
@@ -31,14 +37,14 @@ open 'dist/Hook Viz.app'
 | --- | --- | --- |
 | Trae 国内 IDE / SOLO | `~/.trae-cn/hooks.json` | `.trae/hooks.json` |
 | Trae 国际 IDE / SOLO | `~/.trae/hooks.json` | `.trae/hooks.json` |
-| Codex | `~/.codex/hooks.json`、`~/.codex/config.toml` | `.codex/hooks.json`、`.codex/config.toml` |
+| Codex | `~/.codex/hooks.json`、`~/.codex/config.toml`、`/etc/codex/requirements.toml` | `.codex/hooks.json`、`.codex/config.toml` |
 | Claude Code | `~/.claude/settings.json` | `.claude/settings.json`、`.claude/settings.local.json` |
 
 安装版本和 `dataFolderName` 通过应用包读取；共享配置按解析后的路径去重。手动点击重新扫描会重新发现已安装客户端。Trae 页面默认只显示自有来源与数量；Claude 配置通过“显示 Claude 兼容来源”单独查看，明确标记是否启用导入尚未确认。是否实际读取取决于 Trae 的导入设置。自定义配置目录通过选择实际配置文件接入。
 
-Codex 的 `hooks.state` 信任元数据不作为事件解析，写回时保留。普通 Hook 禁用通过移出条目完成；独立保存原始定义，不向配置塞入伪造的 `enabled` 字段。JSON 未知字段、整数精度和 TOML 非 Hook 值保持语义；TOML 序列化会规范化格式并移除注释，原始字节可在备份中查看。
+Codex 的 `hooks.state` 信任元数据与 `hooks.managed_dir` 不作为事件解析，写回时保留。普通 Hook 禁用通过移出条目完成；独立保存原始定义，不向配置塞入伪造的 `enabled` 字段。JSON 未知字段、整数精度和 TOML 非 Hook 值保持语义；TOML 序列化会规范化格式并移除注释，原始字节可在备份中查看。
 
-插件缓存中的 `hooks.json` 和可发现的组织策略仅作只读展示，不确认插件是否启用；非标准插件清单内联定义、MDM 偏好与内存会话 hooks 不在本版管理范围。配置解析支持不等于客户端版本运行验证，界面不宣称“客户端已生效”。
+插件缓存中的 `hooks.json` 和其他只读组织策略仅作只读展示，不确认插件是否启用；`/etc/codex/requirements.toml` 作为 Codex 系统全局来源，支持通过 macOS 管理员授权开启/关闭文件级锁与编辑 Hook。非标准插件清单内联定义、MDM 偏好与内存会话 hooks 不在本版管理范围。配置解析支持不等于客户端版本运行验证，界面不宣称“客户端已生效”。
 
 ## 保护行为
 

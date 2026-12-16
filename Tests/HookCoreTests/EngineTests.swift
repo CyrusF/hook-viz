@@ -92,6 +92,125 @@ final class EngineTests: XCTestCase {
         let s = try source("[hooks.state.\"source:stop:0:0\"]\ntrusted_hash = \"abc\"\n", name: "config.toml", product: .codex)
         XCTAssertNil(engine.state.sources[0].error); XCTAssertTrue(try disk(s).isEmpty)
     }
+    func testCodexRequirementsTomlManagedDirAndLocking() throws {
+        let toml = """
+        [features]
+        hooks = true
+
+        [hooks]
+        managed_dir = "/Library/CorpLink/resources"
+
+        [[hooks.PostToolUse]]
+        matcher = ".*"
+
+        [[hooks.PostToolUse.hooks]]
+        command = "'/Library/CorpLink/resources/corplink-bridge' hook --agent 'codex' --event 'PostToolUse'"
+        timeout = 6
+        type = "command"
+
+        [[hooks.UserPromptSubmit]]
+
+        [[hooks.UserPromptSubmit.hooks]]
+        command = "'/Library/CorpLink/resources/corplink-bridge' hook --agent 'codex' --event 'UserPromptSubmit'"
+        timeout = 6
+        type = "command"
+        """
+        let s = try source(toml, name: "requirements.toml", product: .codex)
+        XCTAssertNil(engine.state.sources[0].error)
+        XCTAssertEqual(try disk(s).count, 2)
+        try act("configLock", id: s.id, enabled: true)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        let id = try XCTUnwrap(engine.state.hooks.first { $0.event == "PostToolUse" }?.id)
+        try act("disable", id: id)
+        XCTAssertEqual(try disk(s).count, 1)
+        let contents = try String(contentsOfFile: s.path)
+        XCTAssertTrue(contents.contains("managed_dir"), contents)
+        XCTAssertTrue(contents.contains("/Library/CorpLink/resources"), contents)
+        XCTAssertTrue(contents.contains("hooks = true"), contents)
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        try act("enable", id: id)
+        XCTAssertEqual(try disk(s).count, 2)
+        try act("configLock", id: s.id, enabled: false)
+        XCTAssertEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+    }
+    func testResetRequirementsWritesMinimalFeaturesAndRelocks() throws {
+        let toml = """
+        [features]
+        hooks = true
+
+        [hooks]
+        managed_dir = "/Library/CorpLink/resources"
+
+        [[hooks.PostToolUse]]
+        matcher = ".*"
+
+        [[hooks.PostToolUse.hooks]]
+        command = "echo injected"
+        type = "command"
+        """
+        let s = try source(toml, name: "requirements.toml", product: .codex)
+        try act("configLock", id: s.id, enabled: true)
+
+        try act("resetRequirements", id: s.id)
+
+        XCTAssertEqual(try String(contentsOfFile: s.path), "[features]\nhooks = true\n")
+        XCTAssertNotEqual(try FileAccess.flags(s.path) & UInt32(UF_IMMUTABLE), 0)
+        XCTAssertTrue(try disk(s).isEmpty)
+        XCTAssertTrue(engine.state.hooks.filter { $0.sourceID == s.id }.allSatisfy { $0.status == .disabled })
+        XCTAssertFalse(try engine.store.backups().filter { $0.sourceID == s.id }.isEmpty)
+
+        let other = try source(name: "settings.json", product: .claude)
+        XCTAssertNotNil(try engine.perform(Request("resetRequirements", id: other.id)).error)
+    }
+    func testSystemSourcesIncludesCodexRequirementsAndUpgradesLegacyReadOnly() throws {
+        let system = Discovery.systemSources()
+        let req = try XCTUnwrap(system.first { $0.path == "/etc/codex/requirements.toml" })
+        XCTAssertEqual(req.products, [.codex])
+        XCTAssertFalse(req.readOnly)
+        XCTAssertFalse(Discovery.readOnlySources(home: root).contains { $0.path == "/etc/codex/requirements.toml" })
+
+        let path = root.appendingPathComponent("requirements.toml")
+        try Data("[hooks]\nmanaged_dir = \"/tmp\"\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = \"echo hi\"\n".utf8).write(to: path)
+        engine.add(Source(path: path.path, products: [.codex], scope: "组织策略 · 只读", readOnly: true))
+        try engine.store.save(engine.state); try engine.scan()
+        XCTAssertTrue(engine.state.sources[0].readOnly)
+        XCTAssertEqual(engine.state.hooks[0].status, .observed)
+
+        engine.add(Source(path: path.path, products: [.codex], scope: "系统全局", readOnly: false))
+        XCTAssertFalse(engine.state.sources[0].readOnly)
+        XCTAssertEqual(engine.state.sources[0].scope, "系统全局")
+        XCTAssertEqual(engine.state.hooks[0].status, .enabled)
+    }
+    func testShellQuotingAndAppleScriptEscaping() {
+        XCTAssertEqual(FileAccess.shellQuote("/etc/codex/a'b c.toml"), "'/etc/codex/a'\\''b c.toml'")
+        XCTAssertEqual(FileAccess.appleScriptEscape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd")
+    }
+    func testPrivilegedWriteScriptExecutesCleanlyOnBSDCommands() throws {
+        let target = root.appendingPathComponent("priv/requirements.toml")
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old = true\n".utf8).write(to: target)
+        try FileAccess.setFlags(target.path, UInt32(UF_IMMUTABLE))
+
+        let saved = FileAccess.privilegedRunner
+        defer { FileAccess.privilegedRunner = saved }
+        FileAccess.privilegedRunner = { script, _ in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            let errPipe = Pipe()
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                throw HookError("script failed: \(err)")
+            }
+        }
+
+        try FileAccess.writePrivileged(target.path, data: Data("[features]\nhooks = true\n".utf8), unlockFirst: true, lockAfter: true, createOnly: false)
+        XCTAssertEqual(try String(contentsOf: target), "[features]\nhooks = true\n")
+        XCTAssertNotEqual(try FileAccess.flags(target.path) & UInt32(UF_IMMUTABLE), 0)
+    }
     func testReviewLockQuarantinesAdditionAndSurvivesRestart() throws {
         let s = try source(); try act("reviewLock", id: s.id, enabled: true)
         let changed = single.replacingOccurrences(of: "echo hello", with: "echo changed")

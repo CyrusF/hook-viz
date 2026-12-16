@@ -22,13 +22,14 @@ public final class Configuration {
         }
         _ = try entries()
     }
+    /// Codex stores non-event metadata fields alongside lifecycle event arrays under `[hooks]`.
+    private static let nonEventKeys: Set<String> = ["state", "managed_dir"]
     public func entries() throws -> [Hook] {
         guard let value = root["hooks"] else { return [] }
         guard let events = value.object else { throw HookError("hooks 必须是对象") }
         var result: [Hook] = []
         for event in events.keys.sorted() {
-            // Codex persists trust / enablement metadata alongside lifecycle events.
-            if event == "state" { continue }
+            if Self.nonEventKeys.contains(event) { continue }
             guard let groups = events[event]?.array else { throw HookError("hooks.\(event) 必须是数组") }
             for value in groups {
                 guard var group = value.object, let handlers = group.removeValue(forKey: "hooks")?.array else { throw HookError("\(event) 的 hook 组必须包含 hooks 数组") }
@@ -45,7 +46,7 @@ public final class Configuration {
         guard var events = root["hooks"]?.object else { return }
         var offset = 0
         for event in events.keys.sorted() {
-            if event == "state" { continue }
+            if Self.nonEventKeys.contains(event) { continue }
             guard let groups = events[event]?.array else { continue }
             var updated: [JSONValue] = []
             for value in groups {

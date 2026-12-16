@@ -150,7 +150,7 @@ struct MainView: View {
             if model.snapshot.state.sources.contains(where: { $0.error != nil }) {
                 ForEach(model.snapshot.state.sources.filter { $0.error != nil }) { source in notice(source.path + "\n" + (source.error ?? ""), icon: "exclamationmark.triangle") }
             } else {
-                notice("\(model.snapshot.state.sources.filter { !$0.reviewLocked && !$0.readOnly }.count) 个来源尚未开启仅hook锁。启用前会列出当前 Hooks，供你确认基线。", icon: "info.circle")
+                notice("\(model.snapshot.state.sources.filter { !$0.reviewLocked && !$0.readOnly && !$0.needsAdmin }.count) 个来源尚未开启仅hook锁。启用前会列出当前 Hooks，供你确认基线。", icon: "info.circle")
             }
             notice("“已配置启用”不代表客户端已加载；部分客户端还需要信任审批或重启会话。", icon: "arrow.triangle.2.circlepath")
         }
@@ -199,27 +199,40 @@ struct MainView: View {
             HStack(spacing: 12) {
                 Image(systemName: source.readOnly ? "doc.text.magnifyingglass" : "doc.text").font(.title3).foregroundStyle(Color.accentGreen)
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack { Text(source.title).font(.system(size: 12, weight: .semibold)); if !source.exists { statusBadge("文件不存在", color: .secondary) }; if source.readOnly { statusBadge("只读", color: .secondary) } }
+                    HStack {
+                        Text(source.title).font(.system(size: 12, weight: .semibold))
+                        if !source.exists { statusBadge("文件不存在", color: .secondary) }
+                        if source.readOnly { statusBadge("只读", color: .secondary) }
+                        if source.needsAdmin && !source.readOnly { statusBadge("需管理员", color: .orange) }
+                        if source.actualLocked && !source.configLocked { statusBadge("外部已锁定", color: .secondary) }
+                    }
                     Button(source.path) { sourceFilter = source.id }.buttonStyle(.plain).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(source.path)
                 }
                 Spacer()
+                if !source.readOnly && source.watching && source.path == Discovery.codexRequirementsPath {
+                    Button("重置配置") { confirmResetRequirements(source) }
+                        .controlSize(.small)
+                        .help("重置为仅包含 [features] hooks = true 的内容")
+                }
                 if !source.readOnly && source.watching {
                     Picker("保护模式", selection: Binding(
                         get: { protectionMode(source) },
                         set: { confirmProtection(source, mode: $0) }
                     )) {
                         Text("关闭").tag("off")
-                        Text("仅hook锁").tag("review")
+                        if !source.needsAdmin { Text("仅hook锁").tag("review") }
                         Text("文件级锁").tag("file")
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 270)
-                    .help("选择此配置文件的保护模式")
+                    .frame(width: source.needsAdmin ? 190 : 270)
+                    .help(source.needsAdmin ? "系统级配置仅支持文件级锁（开启/关闭需管理员授权）" : "选择此配置文件的保护模式")
                 }
             }
             if let error = source.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-            if !source.exists && !source.readOnly {
+            if source.needsAdmin && !source.readOnly {
+                Text("系统级配置，开启/关闭文件级锁或修改 Hook 时会请求 macOS 管理员授权；不自动在后台锁定。").font(.caption).foregroundStyle(.secondary)
+            } else if !source.exists && !source.readOnly {
                 Text(model.snapshot.state.autoFileLockEnabled && source.autoLockHandled != true ? "等待后台创建有效空配置并锁定；如未成功，请检查上方错误。" : "开启文件级锁后，将自动创建空白配置文件并锁定。").font(.caption).foregroundStyle(.secondary)
             }
             if !source.watching { Text("已停止监测 · 重新添加原项目后可继续管理保留的定义").font(.caption).foregroundStyle(.secondary) }
@@ -248,15 +261,16 @@ struct MainView: View {
     }
     private func confirmProtection(_ source: Source, mode: String) {
         guard mode != protectionMode(source) else { return }
+        let adminNote = source.needsAdmin ? "\n\n此文件位于系统目录，确认后会弹出 macOS 管理员授权（密码或触控 ID）。" : ""
         if mode == "off" {
-            confirmation = Confirmation(title: "关闭保护", detail: source.path + "\n\n关闭后，文件可被外部修改，新发现的 Hook 也不会自动进入审核。已有待审核项仍保持禁用。") {
+            confirmation = Confirmation(title: "关闭保护", detail: source.path + "\n\n关闭后，文件可被外部修改，新发现的 Hook 也不会自动进入审核。已有待审核项仍保持禁用。" + adminNote) {
                 model.send(Request("protectionMode", id: source.id, mode: "off"))
             }
             return
         }
         if mode == "file" {
             let missing = source.exists ? "" : "\n\n当前文件不存在。确认后会创建有效的空白配置文件并立即锁定。"
-            confirmation = Confirmation(title: "开启文件级锁", detail: source.path + "\n\nuchg 会锁定整份文件，包括其他设置。外部写入会失败；此模式不会监测脚本内容。" + missing) {
+            confirmation = Confirmation(title: "开启文件级锁", detail: source.path + "\n\nuchg 会锁定整份文件，包括其他设置。外部写入会失败；此模式不会监测脚本内容。" + missing + adminNote) {
                 model.send(Request("protectionMode", id: source.id, mode: "file"))
             }
             return
@@ -265,6 +279,16 @@ struct MainView: View {
         let baseline = hooks.map { "• " + $0.event + "\n  " + $0.command + "\n  " + $0.scripts.keys.sorted().joined(separator: "\n  ") }.joined(separator: "\n\n")
         confirmation = Confirmation(title: "开启仅hook锁", detail: source.path + "\n\n以下 \(hooks.count) 条配置将作为批准基线。之后新增、定义修改和关联脚本变化将进入审核。此模式不会设置文件级锁，属于发现后禁用。\n\n" + baseline) {
             model.send(Request("protectionMode", id: source.id, text: source.lastHash ?? "missing", mode: "review"))
+        }
+    }
+    private func confirmResetRequirements(_ source: Source) {
+        let relockNote = source.configLocked ? "\n重置完成后会自动重新加上文件级锁。" : ""
+        let adminNote = source.needsAdmin ? "\n此文件位于系统目录，确认后会弹出 macOS 管理员授权（密码或触控 ID）。" : ""
+        confirmation = Confirmation(
+            title: "重置 requirements.toml",
+            detail: source.path + "\n\n将文件内容重置为以下内容（原文件会先保存到本地备份）：\n\n" + Discovery.codexRequirementsDefaultContent.trimmingCharacters(in: .newlines) + relockNote + adminNote
+        ) {
+            model.send(Request("resetRequirements", id: source.id))
         }
     }
     private var history: some View {
@@ -321,7 +345,7 @@ struct MainView: View {
     }
     private var settings: some View {
         VStack(alignment: .leading, spacing: 22) {
-            sectionTitle("后台与通知", detail: "用户级服务 · 无需管理员权限")
+            sectionTitle("后台与通知", detail: "用户级服务 · 系统配置操作时按需请求管理员授权")
             VStack(spacing: 18) {
                 HStack { Label("后台服务", systemImage: "power"); Spacer(); Text(model.serviceStatus).foregroundStyle(.secondary); Button("系统设置") { SMAppService.openSystemSettingsLoginItems() } }
                 Divider()
