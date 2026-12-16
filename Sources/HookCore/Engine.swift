@@ -109,12 +109,25 @@ public final class Engine {
             try store.save(state)
         }
     }
+    private func locksSystemAndParent(_ source: Source) -> Bool {
+        source.path == Discovery.codexRequirementsPath
+    }
     private func scanSource(_ i: Int) throws {
         var source = state.sources[i]
         let bytes = try FileAccess.read(source.path)
         source.exists = bytes != nil
         source.requiresAdmin = FileAccess.requiresAdmin(source.path)
-        source.actualLocked = source.exists ? (try FileAccess.flags(source.path) & UInt32(UF_IMMUTABLE)) != 0 : false
+        let systemParent = locksSystemAndParent(source)
+        if source.exists {
+            if source.ownsLock && systemParent {
+                source.actualLocked = try FileAccess.isLocked(source.path, lockSystemAndParent: true)
+            } else {
+                let flags = try FileAccess.flags(source.path)
+                source.actualLocked = (flags & (systemParent ? FileAccess.immutableMask : UInt32(UF_IMMUTABLE))) != 0
+            }
+        } else {
+            source.actualLocked = false
+        }
         state.sources[i] = source
         if source.configLocked && !source.actualLocked {
             throw HookError("文件级锁已失效或文件缺失，请检查文件后重新开启文件级锁")
@@ -180,27 +193,29 @@ public final class Engine {
     }
     private func write(sourceIndex i: Int, before: Data?, after: Data, operation: String, allowPrivileged: Bool = false) throws {
         let source = state.sources[i]
+        let systemParent = locksSystemAndParent(source)
+        let lockMask = systemParent ? FileAccess.immutableMask : UInt32(UF_IMMUTABLE)
         try writable(source)
         guard try FileAccess.read(source.path) == before else { throw HookError("配置在操作期间发生变化，请刷新后重试") }
         let flags = before == nil ? UInt32(0) : try FileAccess.flags(source.path)
-        if flags & UInt32(UF_IMMUTABLE) != 0 && !source.ownsLock { throw HookError("文件新增了不属于本工具的锁，已中止写入") }
+        if flags & lockMask != 0 && !source.ownsLock { throw HookError("文件新增了不属于本工具的锁，已中止写入") }
         var journal = WriteJournal(id: operation, sourceID: source.id, path: source.path, before: before, after: after, originalFlags: flags, relock: source.configLocked, stage: "prepared")
         if let before { try store.backup(Backup(operationID: operation, sourceID: source.id, data: before)) }
         try store.journal(journal)
         do {
-            if FileAccess.requiresAdmin(source.path) {
+            if FileAccess.requiresAdmin(source.path) || systemParent {
                 guard allowPrivileged else { throw HookError("系统级配置需要管理员权限才能写入") }
                 try FileAccess.writePrivileged(
                     source.path,
                     data: after,
-                    unlockFirst: flags & UInt32(UF_IMMUTABLE) != 0,
+                    unlockFirst: (flags & lockMask) != 0,
                     lockAfter: source.configLocked,
-                    createOnly: before == nil
+                    createOnly: before == nil,
+                    lockSystemAndParent: systemParent
                 )
                 journal.stage = "written"; try store.journal(journal)
                 guard try FileAccess.read(source.path) == after else { throw HookError("写后校验失败") }
-                let updatedFlags = try FileAccess.flags(source.path)
-                let actualLocked = updatedFlags & UInt32(UF_IMMUTABLE) != 0
+                let actualLocked = try FileAccess.isLocked(source.path, lockSystemAndParent: systemParent)
                 if source.configLocked && !actualLocked { throw HookError("写后文件锁校验失败") }
                 state.sources[i].actualLocked = actualLocked
                 state.sources[i].requiresAdmin = FileAccess.requiresAdmin(source.path)
@@ -253,12 +268,13 @@ public final class Engine {
         for journal in try store.journals() { try recoverOne(journal) }
         for i in state.sources.indices where state.sources[i].configLocked && state.sources[i].ownsLock {
             if FileManager.default.fileExists(atPath: state.sources[i].path) {
-                let flags = try FileAccess.flags(state.sources[i].path)
-                if flags & UInt32(UF_IMMUTABLE) == 0 {
-                    if FileAccess.requiresAdmin(state.sources[i].path) {
+                let systemParent = locksSystemAndParent(state.sources[i])
+                if try !FileAccess.isLocked(state.sources[i].path, lockSystemAndParent: systemParent) {
+                    if FileAccess.requiresAdmin(state.sources[i].path) || systemParent {
                         state.sources[i].actualLocked = false
                         continue
                     }
+                    let flags = try FileAccess.flags(state.sources[i].path)
                     try FileAccess.setFlags(state.sources[i].path, flags | UInt32(UF_IMMUTABLE))
                     try audit("恢复文件级锁", "后台启动时完成此前持久化的锁定意图", source: state.sources[i].id)
                 }
@@ -442,14 +458,16 @@ public final class Engine {
             return
         }
         _ = try Configuration(data: bytes, format: state.sources[i].format, sourceID: state.sources[i].id)
+        let systemParent = locksSystemAndParent(state.sources[i])
+        let lockMask = systemParent ? FileAccess.immutableMask : UInt32(UF_IMMUTABLE)
         let flags = try FileAccess.flags(state.sources[i].path)
-        if flags & UInt32(UF_IMMUTABLE) != 0 && !state.sources[i].ownsLock { throw HookError("文件原本已锁定，不接管原有锁") }
-        state.sources[i].originalFlags = flags & ~UInt32(UF_IMMUTABLE)
+        if flags & lockMask != 0 && !state.sources[i].ownsLock { throw HookError("文件原本已锁定，不接管原有锁") }
+        state.sources[i].originalFlags = flags & ~lockMask
         state.sources[i].ownsLock = true; state.sources[i].configLocked = true; state.sources[i].autoLockHandled = true
         // Persist intent first; startup detects a lock missing between these two operations.
         try store.save(state)
         do {
-            try FileAccess.setImmutable(state.sources[i].path, locked: true, allowPrivileged: allowPrivileged)
+            try FileAccess.setImmutable(state.sources[i].path, locked: true, allowPrivileged: allowPrivileged, lockSystemAndParent: systemParent)
         } catch {
             state.sources[i] = prior
             try? store.save(state)
@@ -460,12 +478,13 @@ public final class Engine {
         onNotice?("source:" + state.sources[i].id, "文件级锁 · 已开启", state.sources[i].path + "\n配置文件已锁定。")
     }
     private func unlock(_ i: Int, allowPrivileged: Bool = true) throws {
+        let systemParent = locksSystemAndParent(state.sources[i])
         if state.sources[i].ownsLock && FileManager.default.fileExists(atPath: state.sources[i].path) {
-            try FileAccess.setImmutable(state.sources[i].path, locked: false, allowPrivileged: allowPrivileged)
+            try FileAccess.setImmutable(state.sources[i].path, locked: false, allowPrivileged: allowPrivileged, lockSystemAndParent: systemParent)
         }
         state.sources[i].configLocked = false; state.sources[i].ownsLock = false
         state.sources[i].autoLockHandled = true
-        state.sources[i].actualLocked = FileManager.default.fileExists(atPath: state.sources[i].path) ? (try? FileAccess.flags(state.sources[i].path) & UInt32(UF_IMMUTABLE) != 0) ?? false : false
+        state.sources[i].actualLocked = FileManager.default.fileExists(atPath: state.sources[i].path) ? (try? FileAccess.flags(state.sources[i].path) & (systemParent ? FileAccess.immutableMask : UInt32(UF_IMMUTABLE)) != 0) ?? false : false
         try store.save(state)
     }
     private func enable(_ h: Int, operation: String) throws {

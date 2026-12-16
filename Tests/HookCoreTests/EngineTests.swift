@@ -211,6 +211,43 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: target), "[features]\nhooks = true\n")
         XCTAssertNotEqual(try FileAccess.flags(target.path) & UInt32(UF_IMMUTABLE), 0)
     }
+    func testSystemAndParentLockScriptAppliesUchgSchgToFileAndDirectory() throws {
+        let dir = root.appendingPathComponent("codex-dir")
+        let target = dir.appendingPathComponent("requirements.toml")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("old = true\n".utf8).write(to: target)
+
+        let saved = FileAccess.privilegedRunner
+        defer { FileAccess.privilegedRunner = saved }
+        var scripts: [String] = []
+        FileAccess.privilegedRunner = { script, _ in
+            scripts.append(script)
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/bin/sh")
+            check.arguments = ["-n", "-c", script]
+            try check.run()
+            check.waitUntilExit()
+            XCTAssertEqual(check.terminationStatus, 0, "Invalid shell syntax:\n\(script)")
+        }
+
+        try FileAccess.writePrivileged(target.path, data: Data("[features]\nhooks = true\n".utf8), unlockFirst: true, lockAfter: true, createOnly: false, lockSystemAndParent: true)
+        let writeScript = try XCTUnwrap(scripts.last)
+        XCTAssertTrue(writeScript.contains("/usr/bin/chflags -- nouchg,noschg \"$DIR\""), writeScript)
+        XCTAssertTrue(writeScript.contains("/usr/bin/chflags -- nouchg,noschg \"$TARGET\""), writeScript)
+        XCTAssertTrue(writeScript.contains("/usr/bin/chflags -- uchg,schg \"$TARGET\""), writeScript)
+        XCTAssertTrue(writeScript.contains("/usr/bin/chflags -- uchg,schg \"$DIR\""), writeScript)
+
+        // setImmutable checks flags afterwards, so expect verification error under mock runner, while still verifying script contents.
+        XCTAssertThrowsError(try FileAccess.setImmutable(target.path, locked: true, allowPrivileged: true, lockSystemAndParent: true))
+        let lockScript = try XCTUnwrap(scripts.last)
+        XCTAssertTrue(lockScript.contains("/usr/bin/chflags -- uchg,schg \(FileAccess.shellQuote(target.path))"), lockScript)
+        XCTAssertTrue(lockScript.contains("/usr/bin/chflags -- uchg,schg \(FileAccess.shellQuote(dir.path))"), lockScript)
+
+        try FileAccess.setImmutable(target.path, locked: false, allowPrivileged: true, lockSystemAndParent: true)
+        let unlockScript = try XCTUnwrap(scripts.last)
+        XCTAssertTrue(unlockScript.contains("/usr/bin/chflags -- nouchg,noschg \(FileAccess.shellQuote(dir.path))"), unlockScript)
+        XCTAssertTrue(unlockScript.contains("/usr/bin/chflags -- nouchg,noschg \(FileAccess.shellQuote(target.path))"), unlockScript)
+    }
     func testReviewLockQuarantinesAdditionAndSurvivesRestart() throws {
         let s = try source(); try act("reviewLock", id: s.id, enabled: true)
         let changed = single.replacingOccurrences(of: "echo hello", with: "echo changed")

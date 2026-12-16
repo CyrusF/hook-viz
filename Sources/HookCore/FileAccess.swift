@@ -3,6 +3,7 @@ import Darwin
 
 public enum FileAccess {
     public static var privilegedRunner: (String, String) throws -> Void = defaultPrivilegedRunner
+    public static let immutableMask = UInt32(UF_IMMUTABLE | SF_IMMUTABLE)
 
     public static func requiresAdmin(_ path: String) -> Bool {
         if geteuid() == 0 { return false }
@@ -22,10 +23,53 @@ public enum FileAccess {
         guard stat(path, &info) == 0 else { throw posix("读取文件属性", path) }
         return info.st_flags
     }
+    public static func isLocked(_ path: String, lockSystemAndParent: Bool = false) throws -> Bool {
+        let fileFlags = try flags(path)
+        if !lockSystemAndParent { return (fileFlags & UInt32(UF_IMMUTABLE)) != 0 }
+        let dir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let dirFlags = try flags(dir)
+        return (fileFlags & immutableMask) == immutableMask && (dirFlags & immutableMask) == immutableMask
+    }
     public static func setFlags(_ path: String, _ flags: UInt32) throws {
         guard chflags(path, flags) == 0 else { throw posix("设置文件锁", path) }
     }
-    public static func setImmutable(_ path: String, locked: Bool, allowPrivileged: Bool = false) throws {
+    public static func setImmutable(_ path: String, locked: Bool, allowPrivileged: Bool = false, lockSystemAndParent: Bool = false) throws {
+        if lockSystemAndParent {
+            guard allowPrivileged else { throw HookError("系统级锁定需要管理员权限：\(path)") }
+            let dir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            let targetQ = shellQuote(path)
+            let dirQ = shellQuote(dir)
+            let script: String
+            if locked {
+                script = [
+                    "set -e",
+                    "/usr/bin/chflags -- uchg,schg \(targetQ)",
+                    "/usr/bin/chflags -- uchg,schg \(dirQ)"
+                ].joined(separator: "\n")
+            } else {
+                script = [
+                    "set -e",
+                    "if [ -e \(dirQ) ]; then /usr/bin/chflags -- nouchg,noschg \(dirQ); fi",
+                    "if [ -e \(targetQ) ]; then /usr/bin/chflags -- nouchg,noschg \(targetQ); fi"
+                ].joined(separator: "\n")
+            }
+            let prompt = locked
+                ? "Hook Viz 需要管理员权限以锁定系统配置文件及目录（uchg+schg）：\(path)"
+                : "Hook Viz 需要管理员权限以解除系统配置文件及目录锁（uchg+schg）：\(path)"
+            try privilegedRunner(script, prompt)
+            let fileFlags = try flags(path)
+            let dirFlags = try flags(dir)
+            if locked {
+                guard (fileFlags & immutableMask) == immutableMask && (dirFlags & immutableMask) == immutableMask else {
+                    throw HookError("管理员操作后文件/目录锁状态校验失败：\(path)")
+                }
+            } else {
+                guard (fileFlags & immutableMask) == 0 && (dirFlags & immutableMask) == 0 else {
+                    throw HookError("管理员操作后文件/目录解锁校验失败：\(path)")
+                }
+            }
+            return
+        }
         let current = try flags(path)
         let target = locked ? (current | UInt32(UF_IMMUTABLE)) : (current & ~UInt32(UF_IMMUTABLE))
         if chflags(path, target) == 0 { return }
@@ -45,7 +89,7 @@ public enum FileAccess {
         errno = code
         throw posix("设置文件锁", path)
     }
-    public static func writePrivileged(_ path: String, data: Data, unlockFirst: Bool, lockAfter: Bool, createOnly: Bool) throws {
+    public static func writePrivileged(_ path: String, data: Data, unlockFirst: Bool, lockAfter: Bool, createOnly: Bool, lockSystemAndParent: Bool = false) throws {
         let staged = FileManager.default.temporaryDirectory.appendingPathComponent("hookviz-stage-" + UUID().uuidString)
         let fd = open(staged.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else { throw posix("创建暂存文件", staged.path) }
@@ -69,51 +113,65 @@ public enum FileAccess {
         let target = shellQuote(path)
         let dir = shellQuote(URL(fileURLWithPath: path).deletingLastPathComponent().path)
         let src = shellQuote(staged.path)
+        let lockFlags = lockSystemAndParent ? "uchg,schg" : "uchg"
+        let unlockFlags = lockSystemAndParent ? "nouchg,noschg" : "nouchg"
+        let unlockDirCmd = lockSystemAndParent ? "if [ -e \"$DIR\" ]; then /usr/bin/chflags -- \(unlockFlags) \"$DIR\"; fi" : ":"
+        let lockDirCmd = (lockAfter && lockSystemAndParent) ? "/usr/bin/chflags -- \(lockFlags) \"$DIR\"" : ":"
+        let relockTrapCmd = lockSystemAndParent
+            ? "/usr/bin/chflags -- \(lockFlags) \"$TARGET\" 2>/dev/null || true; /usr/bin/chflags -- \(lockFlags) \"$DIR\" 2>/dev/null || true"
+            : "/usr/bin/chflags -- \(lockFlags) \"$TARGET\" 2>/dev/null || true"
         let script: String
         if createOnly {
-            script = [
-                "set -e",
-                "TARGET=\(target)",
-                "DIR=\(dir)",
-                "SRC=\(src)",
-                "/bin/mkdir -p -- \"$DIR\"",
-                "if [ -e \"$TARGET\" ]; then echo 'file already exists' >&2; exit 17; fi",
-                "TMP=\"$DIR/.hookviz-tmp-$$\"",
-                "trap '/bin/rm -f -- \"$TMP\"' EXIT",
-                "/bin/cp -- \"$SRC\" \"$TMP\"",
-                "/bin/chmod -- 0644 \"$TMP\"",
-                "/usr/sbin/chown -- root:wheel \"$TMP\"",
-                "/bin/mv -n -- \"$TMP\" \"$TARGET\"",
-                "if [ -e \"$TMP\" ]; then echo 'concurrent create detected' >&2; exit 17; fi",
-                "trap - EXIT",
-                lockAfter ? "/usr/bin/chflags -- uchg \"$TARGET\"" : ":"
-            ].joined(separator: "\n")
-        } else {
             let failTrap = (unlockFirst && lockAfter)
-                ? "trap '/bin/rm -f -- \"$TMP\"; /usr/bin/chflags -- uchg \"$TARGET\" 2>/dev/null || true' EXIT"
+                ? "trap '/bin/rm -f -- \"$TMP\"; \(relockTrapCmd)' EXIT"
                 : "trap '/bin/rm -f -- \"$TMP\"' EXIT"
             script = [
                 "set -e",
                 "TARGET=\(target)",
                 "DIR=\(dir)",
                 "SRC=\(src)",
+                unlockDirCmd,
+                "/bin/mkdir -p -- \"$DIR\"",
+                "if [ -e \"$TARGET\" ]; then echo 'file already exists' >&2; exit 17; fi",
+                "TMP=\"$DIR/.hookviz-tmp-$$\"",
+                failTrap,
+                "/bin/cp -- \"$SRC\" \"$TMP\"",
+                "/bin/chmod -- 0644 \"$TMP\"",
+                "/usr/sbin/chown -- root:wheel \"$TMP\"",
+                "/bin/mv -n -- \"$TMP\" \"$TARGET\"",
+                "if [ -e \"$TMP\" ]; then echo 'concurrent create detected' >&2; exit 17; fi",
+                "trap - EXIT",
+                lockAfter ? "/usr/bin/chflags -- \(lockFlags) \"$TARGET\"" : ":",
+                lockDirCmd
+            ].joined(separator: "\n")
+        } else {
+            let failTrap = (unlockFirst && lockAfter)
+                ? "trap '/bin/rm -f -- \"$TMP\"; \(relockTrapCmd)' EXIT"
+                : "trap '/bin/rm -f -- \"$TMP\"' EXIT"
+            script = [
+                "set -e",
+                "TARGET=\(target)",
+                "DIR=\(dir)",
+                "SRC=\(src)",
+                unlockDirCmd,
                 "/bin/mkdir -p -- \"$DIR\"",
                 "TMP=\"$DIR/.hookviz-tmp-$$\"",
-                "trap '/bin/rm -f -- \"$TMP\"' EXIT",
+                failTrap,
                 "/bin/cp -- \"$SRC\" \"$TMP\"",
                 "if [ -e \"$TARGET\" ]; then",
                 "  MODE=$(/usr/bin/stat -f '%Lp' \"$TARGET\")",
                 "  OWNER=$(/usr/bin/stat -f '%u:%g' \"$TARGET\")",
                 "  /bin/chmod -- \"$MODE\" \"$TMP\"",
                 "  /usr/sbin/chown -- \"$OWNER\" \"$TMP\"",
-                unlockFirst ? "  \(failTrap)\n  /usr/bin/chflags -- nouchg \"$TARGET\"" : "  :",
+                unlockFirst ? "  /usr/bin/chflags -- \(unlockFlags) \"$TARGET\"" : "  :",
                 "else",
                 "  /bin/chmod -- 0644 \"$TMP\"",
                 "  /usr/sbin/chown -- root:wheel \"$TMP\"",
                 "fi",
                 "/bin/mv -f -- \"$TMP\" \"$TARGET\"",
                 "trap - EXIT",
-                lockAfter ? "/usr/bin/chflags -- uchg \"$TARGET\"" : ":"
+                lockAfter ? "/usr/bin/chflags -- \(lockFlags) \"$TARGET\"" : ":",
+                lockDirCmd
             ].joined(separator: "\n")
         }
         let prompt = "Hook Viz 需要管理员权限以更新并保护系统配置文件：\(path)"

@@ -19,6 +19,8 @@ import HookCore
     let service = SMAppService.agent(plistName: "dev.hookviz.agent.plist")
     private var timer: Timer?
     private var refreshing = false
+    private var starting = false
+    private var autoReregistered = false
     init() {
         if demo { loadDemo(); connected = true; serviceStatus = "界面预览"; notificationStatus = "预览" }
         else {
@@ -67,16 +69,40 @@ import HookCore
         } }
     }
     func start(automatic: Bool = false) {
-        guard !demo else { return }
+        guard !demo && !starting else { return }
+        if !automatic && service.status == .enabled && !connected {
+            reregisterAndConnect(automatic: false)
+            return
+        }
         do {
-            if !automatic && service.status == .enabled && !connected { try service.unregister() }
             if service.status != .enabled { try service.register() }
             refreshService()
             if service.status == .requiresApproval && !automatic { SMAppService.openSystemSettingsLoginItems() }
-            requestAgentNotificationPermission(attempt: 0)
+            requestAgentNotificationPermission(attempt: 0, automatic: automatic)
         } catch { self.error = error.localizedDescription }
     }
-    private func requestAgentNotificationPermission(attempt: Int) {
+    private func reregisterAndConnect(automatic: Bool) {
+        guard !starting else { return }
+        starting = true
+        busy = true
+        connectionError = nil
+        Task { @MainActor in
+            defer { self.starting = false; self.busy = false }
+            do {
+                try await self.service.unregister()
+                // Give launchd / backgroundtaskmanagementd time to tear down an invalidated ad-hoc entry.
+                try? await Task.sleep(for: .seconds(1.5))
+                try self.service.register()
+                self.refreshService()
+                if self.service.status == .requiresApproval && !automatic { SMAppService.openSystemSettingsLoginItems() }
+                self.requestAgentNotificationPermission(attempt: 0, automatic: automatic)
+            } catch {
+                self.refreshService()
+                self.error = error.localizedDescription
+            }
+        }
+    }
+    private func requestAgentNotificationPermission(attempt: Int, automatic: Bool = false) {
         guard service.status == .enabled else { refreshService(); return }
         AgentClient().send(Request("requestNotificationPermission")) { result in Task { @MainActor in
             switch result {
@@ -86,13 +112,18 @@ import HookCore
                 self.connectionError = nil
                 self.notifications()
             case .failure(let failure):
+                if automatic && attempt == 3 && !self.autoReregistered && self.service.status == .enabled {
+                    self.autoReregistered = true
+                    self.reregisterAndConnect(automatic: true)
+                    return
+                }
                 guard attempt < 10 else {
                     self.connected = false
                     self.connectionError = failure.localizedDescription
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self.requestAgentNotificationPermission(attempt: attempt + 1)
+                    self.requestAgentNotificationPermission(attempt: attempt + 1, automatic: automatic)
                 }
             }
         } }

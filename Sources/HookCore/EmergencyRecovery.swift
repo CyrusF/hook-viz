@@ -11,7 +11,12 @@ public enum EmergencyRecovery {
         for i in state.sources.indices {
             let source = state.sources[i]
             if source.ownsLock && FileManager.default.fileExists(atPath: source.path) {
-                try FileAccess.setImmutable(source.path, locked: false, allowPrivileged: true)
+                try FileAccess.setImmutable(
+                    source.path,
+                    locked: false,
+                    allowPrivileged: true,
+                    lockSystemAndParent: source.path == Discovery.codexRequirementsPath
+                )
             }
             state.sources[i].ownsLock = false; state.sources[i].configLocked = false; state.sources[i].reviewLocked = false
             state.sources[i].autoLockHandled = true
