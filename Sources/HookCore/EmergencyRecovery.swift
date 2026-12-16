@@ -10,7 +10,9 @@ public enum EmergencyRecovery {
         try store.save(state)
         for i in state.sources.indices {
             let source = state.sources[i]
-            if source.ownsLock && FileManager.default.fileExists(atPath: source.path) {
+            if source.ownsLock && (source.daemonEnrolled == true || source.path == Discovery.codexRequirementsPath) {
+                try DaemonLauncher.unlock(source)
+            } else if source.ownsLock && FileManager.default.fileExists(atPath: source.path) {
                 try FileAccess.setImmutable(
                     source.path,
                     locked: false,
@@ -19,6 +21,8 @@ public enum EmergencyRecovery {
                 )
             }
             state.sources[i].ownsLock = false; state.sources[i].configLocked = false; state.sources[i].reviewLocked = false
+            state.sources[i].daemonEnrolled = nil
+            state.sources[i].error = nil
             state.sources[i].autoLockHandled = true
             state.sources[i].actualLocked = (try? FileAccess.flags(source.path) & UInt32(UF_IMMUTABLE) != 0) ?? false
             try store.save(state)

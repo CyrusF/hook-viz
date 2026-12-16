@@ -176,7 +176,7 @@ struct MainView: View {
     private var hookPage: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let product = Product(rawValue: model.page) {
-                sectionTitle("配置来源", detail: "文件级锁与仅hook锁可独立开启")
+                sectionTitle("配置来源", detail: "按文件选择保护模式")
                 ForEach(model.sources(for: product)) { source in sourceRow(source) }
                 if product == .trae {
                     notice("以上是 Trae 自有配置：国内版 ~/.trae-cn/hooks.json，国际版 ~/.trae/hooks.json，项目内 .trae/hooks.json。文件不存在表示该位置尚未创建配置。", icon: "doc.text")
@@ -209,29 +209,35 @@ struct MainView: View {
                     Button(source.path) { sourceFilter = source.id }.buttonStyle(.plain).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(source.path)
                 }
                 Spacer()
-                if !source.readOnly && source.watching && source.path == Discovery.codexRequirementsPath {
+                if !source.readOnly && source.watching && source.isSystemRequirements {
                     Button("重置配置") { confirmResetRequirements(source) }
                         .controlSize(.small)
                         .help("重置为仅包含 [features] hooks = true 的内容")
                 }
-                if !source.readOnly && source.watching {
+                if !source.readOnly && source.watching && source.needsRepairSetup {
+                    Button("关闭") { confirmProtection(source, mode: "off") }
+                    Button(fileLockLabel(source)) { confirmProtection(source, mode: "file") }
+                        .buttonStyle(.borderedProminent)
+                } else if !source.readOnly && source.watching {
                     Picker("保护模式", selection: Binding(
                         get: { protectionMode(source) },
                         set: { confirmProtection(source, mode: $0) }
                     )) {
                         Text("关闭").tag("off")
                         if !source.needsAdmin { Text("仅hook锁").tag("review") }
-                        Text("文件级锁").tag("file")
+                        Text(fileLockLabel(source)).tag("file")
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: source.needsAdmin ? 190 : 270)
+                    .frame(width: source.isSystemRequirements ? 320 : (source.needsAdmin ? 190 : 270))
                     .help(source.needsAdmin ? "系统级配置仅支持文件级锁（开启/关闭需管理员授权）" : "选择此配置文件的保护模式")
                 }
             }
             if let error = source.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-            if source.needsAdmin && !source.readOnly {
-                Text("系统级配置，开启/关闭文件级锁或修改 Hook 时会请求 macOS 管理员授权；不自动在后台锁定。").font(.caption).foregroundStyle(.secondary)
+            if source.isSystemRequirements && !source.readOnly && source.watching {
+                Text(repairDescription).font(.caption).foregroundStyle(.secondary)
+            } else if source.needsAdmin && !source.readOnly {
+                Text("修改配置或开关文件级锁需要管理员授权。").font(.caption).foregroundStyle(.secondary)
             } else if !source.exists && !source.readOnly {
                 Text(model.snapshot.state.autoFileLockEnabled && source.autoLockHandled != true ? "等待后台创建有效空配置并锁定；如未成功，请检查上方错误。" : "开启文件级锁后，将自动创建空白配置文件并锁定。").font(.caption).foregroundStyle(.secondary)
             }
@@ -254,13 +260,17 @@ struct MainView: View {
             if hook.status == .enabled { Button { model.send(Request("disable", id: hook.id)) } label: { Image(systemName: "pause.fill") }.help("禁用 Hook").controlSize(.small).disabled(model.busy) }
         }.padding(20).card()
     }
+    private func fileLockLabel(_ source: Source) -> String {
+        source.isSystemRequirements ? "文件级锁 && 自动恢复" : "文件级锁"
+    }
+    private let repairDescription = "开启后，文件被修改、删除或锁失效时，后台会重置为仅含 [features] hooks = true 的默认配置并重新锁定。"
     private func protectionMode(_ source: Source) -> String {
         if source.configLocked { return "file" }
         if source.reviewLocked { return "review" }
         return "off"
     }
     private func confirmProtection(_ source: Source, mode: String) {
-        guard mode != protectionMode(source) else { return }
+        guard mode != protectionMode(source) || (mode == "file" && source.needsRepairSetup) else { return }
         let adminNote = source.needsAdmin ? "\n\n此文件位于系统目录，确认后会弹出 macOS 管理员授权（密码或触控 ID）。" : ""
         if mode == "off" {
             confirmation = Confirmation(title: "关闭保护", detail: source.path + "\n\n关闭后，文件可被外部修改，新发现的 Hook 也不会自动进入审核。已有待审核项仍保持禁用。" + adminNote) {
@@ -269,8 +279,11 @@ struct MainView: View {
             return
         }
         if mode == "file" {
-            let missing = source.exists ? "" : "\n\n当前文件不存在。确认后会创建有效的空白配置文件并立即锁定。"
-            confirmation = Confirmation(title: "开启文件级锁", detail: source.path + "\n\nuchg 会锁定整份文件，包括其他设置。外部写入会失败；此模式不会监测脚本内容。" + missing + adminNote) {
+            let missing = source.exists ? "" : "\n\n当前文件不存在，确认后会创建并锁定配置文件。"
+            let service = source.isSystemRequirements
+                ? "\n\n" + repairDescription + "\n\n一次管理员授权即可锁定文件并安装 root 修复服务。关闭保护时会卸载该服务。"
+                : adminNote
+            confirmation = Confirmation(title: "开启" + fileLockLabel(source), detail: source.path + "\n\n文件级锁会锁定整份配置，包括其他设置。" + missing + service) {
                 model.send(Request("protectionMode", id: source.id, mode: "file"))
             }
             return

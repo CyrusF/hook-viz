@@ -49,12 +49,16 @@ try:
     started = True
     response = request("snapshot")
     source = next(s for s in response["state"]["sources"] if Path(s["path"]).resolve() == config.resolve())
-    request("reviewLock", id=source["id"], enabled=True, text=source["lastHash"])
+    # Probe action dispatch on a non-admin fixture without invoking any administrator operation.
+    probe = command(str(bin_dir / "hookctl"), "--service", name, "request",
+                    json.dumps({"action": "authorizeRepair", "id": source["id"]}), check=False)
+    assert probe.returncode == 1 and json.loads(probe.stdout)["error"] == "仅系统级 requirements.toml 支持自动恢复", probe
+    request("protectionMode", id=source["id"], mode="review", text=source["lastHash"])
     config.write_text(config.read_text().replace("echo initial", "echo outside"))
     response = wait(lambda r: any(h["status"] == "待审核" for h in r["state"]["hooks"]))
     pending = next(h for h in response["state"]["hooks"] if h["status"] == "待审核")
     assert all(not group["hooks"] for group in json.loads(config.read_text())["hooks"]["Stop"])
-    request("configLock", id=source["id"], enabled=True)
+    request("protectionMode", id=source["id"], mode="file")
     assert config.stat().st_flags & 2
     request("approve", id=pending["id"])
     assert config.stat().st_flags & 2
@@ -84,9 +88,14 @@ try:
         initialize_claude()
         assert not marker.exists(), "Claude executed a disabled fixture"
         print("PASS: installed Claude Code --init-only runs approved SessionStart hook and skips disabled hook; no model conversation")
+    # Ordinary files must never be rewritten or relocked by an external-change scan.
+    os.chflags(config, config.stat().st_flags & ~2)
+    config.write_bytes(b"{}")
+    request("scan")
+    assert config.read_bytes() == b"{}" and not config.stat().st_flags & 2
     request("stopProtection")
     assert not config.stat().st_flags & 2
-    print("PASS: launchd + XPC, directory monitoring, quarantine, approval, uchg relock, persistent pending state after restart, unlock cleanup")
+    print("PASS: launchd + XPC, directory monitoring, quarantine, approval, ordinary files left unchanged, uchg relock after approval, persistent pending state after restart, unlock cleanup")
 finally:
     if started:
         command("launchctl", "bootout", domain + "/" + name, check=False)

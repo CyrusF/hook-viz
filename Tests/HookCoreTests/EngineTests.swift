@@ -28,6 +28,169 @@ final class EngineTests: XCTestCase {
         XCTAssertNil(response.error, response.error ?? ""); return response
     }
     func disk(_ source: Source) throws -> [Hook] { try Configuration(data: Data(contentsOf: URL(fileURLWithPath: source.path)), format: source.format, sourceID: source.id).entries() }
+    func testAutomaticRepairIsExclusiveToSystemRequirements() throws {
+        var system = try XCTUnwrap(Discovery.systemSources().first)
+        XCTAssertTrue(system.isSystemRequirements)
+        XCTAssertFalse(system.needsRepairSetup)
+        system.configLocked = true
+        system.ownsLock = true
+        XCTAssertTrue(system.needsRepairSetup)
+        system.daemonEnrolled = true
+        XCTAssertFalse(system.needsRepairSetup)
+        let local = try source("model = \"keep\"\n", name: "requirements.toml", product: .codex)
+        XCTAssertFalse(local.isSystemRequirements)
+        try act("configLock", id: local.id, enabled: true)
+        let managed = engine.state.sources[0]
+        XCTAssertFalse(managed.needsRepairSetup)
+        XCTAssertNil(managed.daemonEnrolled)
+        XCTAssertThrowsError(try DaemonLauncher.authorize(managed, prompt: "test"))
+        XCTAssertThrowsError(try RepairPlan.load(id: local.id, user: getuid()))
+        let response = try engine.perform(Request("authorizeRepair", id: local.id))
+        XCTAssertEqual(response.error, "仅系统级 requirements.toml 支持自动恢复")
+        XCTAssertEqual(try String(contentsOfFile: local.path), "model = \"keep\"\n")
+    }
+
+    func testNoAutomaticRecoveryAfterEditDeletionOrRestartOutsideSystemPath() throws {
+        let ordinary = try source()
+        let sameName = try source("other = 42\n", name: "requirements.toml", product: .codex)
+        for s in [ordinary, sameName] {
+            let response = try engine.perform(Request("protectionMode", id: s.id, mode: "file"))
+            XCTAssertNil(response.error)
+            try FileAccess.setFlags(s.path, 0)
+            try FileAccess.replace(s.path, data: Data("external".utf8))
+        }
+        try engine.scan()
+        engine = try Engine(root: root.appendingPathComponent("db"), home: root, discover: false)
+        try engine.scan()
+        for s in [ordinary, sameName] {
+            XCTAssertFalse(try FileAccess.isLocked(s.path))
+            XCTAssertEqual(try String(contentsOfFile: s.path), "external")
+            try FileManager.default.removeItem(atPath: s.path)
+        }
+        try engine.scan()
+        for s in [ordinary, sameName] { XCTAssertNil(try FileAccess.read(s.path)) }
+        XCTAssertTrue(try engine.store.backups().isEmpty)
+        XCTAssertFalse(try engine.store.events().contains { $0.action == "自动恢复文件级锁" })
+    }
+
+    func testReplacedAndRelockedOrdinaryFileIsLeftIntact() throws {
+        let s = try source("other = 42\n", name: "requirements.toml", product: .codex)
+        try act("configLock", id: s.id, enabled: true)
+        try FileAccess.setFlags(s.path, 0)
+        let replacement = Data("other = 43\n".utf8)
+        try FileAccess.replace(s.path, data: replacement)
+        try FileAccess.setFlags(s.path, UInt32(UF_IMMUTABLE))
+        try engine.scan()
+        XCTAssertEqual(try FileAccess.read(s.path), replacement)
+        XCTAssertTrue(try engine.store.backups().isEmpty)
+    }
+
+    func testDaemonPlanAndLauncherAreBoundToApprovedFile() throws {
+        let s = try source("custom = 3\n", name: "requirements.toml", product: .codex)
+        XCTAssertThrowsError(try RepairPlan(source: s))
+        try act("configLock", id: s.id, enabled: true)
+        let plan = try RepairPlan(source: engine.state.sources[0])
+        XCTAssertEqual(plan.data, Data(Discovery.codexRequirementsDefaultContent.utf8))
+        XCTAssertEqual(plan.id, s.id)
+        XCTAssertThrowsError(try plan.restore(expected: "missing"))
+        XCTAssertEqual(try String(contentsOfFile: s.path), "custom = 3\n")
+        try FileAccess.setFlags(s.path, 0)
+        try FileManager.default.removeItem(atPath: s.path)
+        try plan.restore(expected: "missing")
+        XCTAssertTrue(try FileAccess.isLocked(s.path))
+        XCTAssertEqual(try FileAccess.read(s.path), plan.data)
+        let script = DaemonLauncher.installScript(plan, staged: root.appendingPathComponent("plan"), binary: "/tmp/A ' B", resource: "/tmp/repair.plist", script: ":")
+        XCTAssertTrue(script.contains("launchctl bootstrap system"))
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/bin/sh")
+        check.arguments = ["-n", "-c", script]
+        try check.run()
+        check.waitUntilExit()
+        XCTAssertEqual(check.terminationStatus, 0)
+    }
+
+    func testRepairPlanPreservesAuthorizationAcrossPrivateVarAlias() throws {
+        let url = root.appendingPathComponent("alias.json")
+        var source = Source(path: url.path, products: [.claude], scope: "测试")
+        source.path = root.path.hasPrefix("/var/") ? "/private" + url.path : url.path
+        source.ownsLock = true
+        source.configLocked = true
+        let before = Data("invalid".utf8)
+        try before.write(to: url)
+        let plan = try RepairPlan(source: source)
+        try plan.restore(expected: Codec.hash(before))
+        XCTAssertEqual(try FileAccess.read(url.path), plan.data)
+        XCTAssertTrue(try FileAccess.isLocked(url.path))
+    }
+
+    func testLauncherInstallFailureAndRemovalInIsolatedDirectory() throws {
+        let s = try source()
+        try act("configLock", id: s.id, enabled: true)
+        let plan = try RepairPlan(source: engine.state.sources[0])
+        let staged = root.appendingPathComponent("staged plan")
+        try Codec.encode(plan).write(to: staged)
+        let saved = FileAccess.privilegedRunner
+        defer { FileAccess.privilegedRunner = saved }
+        let sandbox = root.appendingPathComponent("launcher")
+        try FileManager.default.createDirectory(at: sandbox.appendingPathComponent("Library/LaunchDaemons"), withIntermediateDirectories: true)
+        FileAccess.privilegedRunner = { script, _ in
+            let fixture = script
+                .replacingOccurrences(of: "/Library/", with: sandbox.path + "/Library/")
+                .replacingOccurrences(of: DaemonLauncher.directory, with: sandbox.path + "/records")
+                .replacingOccurrences(of: "-o root -g wheel", with: "")
+                .replacingOccurrences(of: "/bin/launchctl", with: "fixture_launchctl")
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.currentDirectoryURL = sandbox
+            process.arguments = ["-c", """
+            fixture_launchctl() {
+              case "$1" in
+              print) test -f running ;;
+              bootstrap) test -f "$3" && touch running ;;
+              bootout) rm running ;;
+              esac
+            }
+            \(fixture)
+            """]
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 { throw HookError("安装失败") }
+        }
+        let running = sandbox.appendingPathComponent("running").path
+        let record = sandbox.appendingPathComponent("records/" + plan.id)
+        for action in ["false", ":"] {
+            let script = DaemonLauncher.installScript(plan, staged: staged, binary: staged.path, resource: staged.path, script: action)
+            if action == "false" {
+                XCTAssertThrowsError(try FileAccess.privilegedRunner(script, ""))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: running))
+            } else {
+                try FileAccess.privilegedRunner(script, "")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: running))
+                XCTAssertEqual(try Data(contentsOf: record), try Data(contentsOf: staged))
+            }
+        }
+        try DaemonLauncher.unlock(engine.state.sources[0])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: running))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+        XCTAssertFalse(try FileAccess.isLocked(s.path))
+    }
+
+    func testAgentVersionDetectsIncompatibleRunningAgent() throws {
+        var snapshot = try engine.snapshot()
+        XCTAssertFalse(snapshot.needsAgentUpdate)
+        snapshot.agentVersion = "1.1.0"
+        XCTAssertTrue(try Codec.decode(Snapshot.self, Codec.encode(snapshot)).needsAgentUpdate)
+        snapshot.agentVersion = "1.10.0"
+        XCTAssertFalse(snapshot.needsAgentUpdate)
+        for file in ["Info.plist", "HookAgent-Info.plist"] {
+            let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+            let data = try Data(contentsOf: resources.appendingPathComponent(file))
+            let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, Snapshot.currentAgentVersion)
+        }
+    }
+
     func testFirstScanDoesNotWriteAndJSONRoundTripPreservesUnknownFields() throws {
         let s = try source(); XCTAssertEqual(try String(contentsOfFile: s.path), single)
         let id = engine.state.hooks[0].id

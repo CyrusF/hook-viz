@@ -64,6 +64,14 @@ public struct Source: Codable, Identifiable, Equatable {
     public var error: String?
     public var exists = false
     public var lastHash: String?
+    public var daemonEnrolled: Bool?
+    public var isRequirements: Bool {
+        products.contains(.codex) && URL(fileURLWithPath: path).lastPathComponent == "requirements.toml"
+    }
+    public var isSystemRequirements: Bool { path == Discovery.codexRequirementsPath }
+    public var needsRepairSetup: Bool {
+        isSystemRequirements && configLocked && ownsLock && (daemonEnrolled != true || error != nil)
+    }
     public var autoLockHandled: Bool?
     public var requiresAdmin: Bool?
     public var needsAdmin: Bool { requiresAdmin ?? false }
@@ -177,7 +185,11 @@ public struct Snapshot: Codable {
     public var executions: [HookExecution]
     public var backups: [Backup]
     public var error: String?
-    public var agentVersion = "1.1.0"
+    public static let currentAgentVersion = "1.2.1"
+    public var agentVersion = Snapshot.currentAgentVersion
+    public var needsAgentUpdate: Bool {
+        agentVersion.compare(Self.currentAgentVersion, options: .numeric) == .orderedAscending
+    }
     public init(state: AppState, events: [AuditEvent], executions: [HookExecution] = [], backups: [Backup], error: String? = nil) {
         self.state = state; self.events = events; self.executions = executions; self.backups = backups; self.error = error
     }

@@ -10,7 +10,7 @@ final class Service: NSObject, AgentProtocol, NSXPCListenerDelegate, UNUserNotif
     let queue = DispatchQueue(label: "dev.hookviz.agent.operations")
     var timer: DispatchSourceTimer?
     var watchers: [DispatchSourceFileSystemObject] = []
-    var watched = Set<String>()
+    var watched = [String: ino_t]()
     var wakeObserver: NSObjectProtocol?
     var lastPrune = Date()
     let logger = Logger(subsystem: "dev.hookviz", category: "agent")
@@ -52,11 +52,20 @@ final class Service: NSObject, AgentProtocol, NSXPCListenerDelegate, UNUserNotif
             while !FileManager.default.fileExists(atPath: url.path) && url.path != "/" { url.deleteLastPathComponent() }
             return url.path
         })
-        guard paths != watched else { return }
-        watchers.forEach { $0.cancel() }; watchers = []; watched = paths
+        // Directory events cover atomic replacement. Watch file vnodes too for
+        // in-place writes and chflags, and rebind when a path gets a new inode.
+        paths.formUnion(engine.state.sources.filter { $0.isSystemRequirements && $0.watching && $0.configLocked && $0.ownsLock && $0.exists }.map(\.path))
+        var inodes = [String: ino_t]()
+        for path in paths {
+            var info = stat()
+            if stat(path, &info) == 0 { inodes[path] = info.st_ino }
+        }
+        guard inodes != watched else { return }
+        watchers.forEach { $0.cancel() }; watchers = []; watched = [:]
         for path in paths {
             let fd = open(path, O_EVTONLY)
-            if fd < 0 { logger.error("目录监测失败：\(path, privacy: .public)"); continue }
+            if fd < 0 { logger.error("路径监测失败：\(path, privacy: .public)"); continue }
+            watched[path] = inodes[path]
             let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .extend], queue: queue)
             watcher.setEventHandler { [weak self] in self?.scan() }
             watcher.setCancelHandler { close(fd) }; watcher.resume(); watchers.append(watcher)

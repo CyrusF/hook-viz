@@ -41,6 +41,24 @@ import HookCore
         @unknown default: serviceStatus = "未知"
         }
     }
+    // An older, already running agent can answer snapshots but lack new actions.
+    private func acceptAgent(_ value: Snapshot) -> Bool {
+        guard !starting else { return false }
+        if value.needsAgentUpdate {
+            connected = false
+            if !autoReregistered && service.status == .enabled {
+                autoReregistered = true
+                reregisterAndConnect(automatic: true)
+            } else {
+                connectionError = "后台仍为 \(value.agentVersion)，需要 \(Snapshot.currentAgentVersion) 或更高版本。请点击“启用后台服务”重新注册。"
+            }
+            return false
+        }
+        snapshot = value
+        connected = true
+        connectionError = nil
+        return true
+    }
     func refresh() {
         guard !demo && !busy && !refreshing else { return }
         refreshService()
@@ -49,7 +67,8 @@ import HookCore
         AgentClient().send(Request("snapshot")) { result in Task { @MainActor in
             self.refreshing = false
             switch result {
-            case .success(let value): self.snapshot = value; self.connected = true; self.connectionError = value.error
+            case .success(let value):
+                if self.acceptAgent(value) { self.connectionError = value.error }
             case .failure(let error): self.connected = false; self.connectionError = error.localizedDescription
             }
         } }
@@ -62,7 +81,8 @@ import HookCore
             self.busy = false
             switch result {
             case .success(let value):
-                self.snapshot = value; self.connected = true; self.error = value.error
+                guard self.acceptAgent(value) else { return }
+                self.error = value.error
                 if value.error == nil { completion?() }
             case .failure(let failure): self.connected = false; self.error = failure.localizedDescription
             }
@@ -84,6 +104,7 @@ import HookCore
     private func reregisterAndConnect(automatic: Bool) {
         guard !starting else { return }
         starting = true
+        connected = false
         busy = true
         connectionError = nil
         Task { @MainActor in
@@ -107,9 +128,7 @@ import HookCore
         AgentClient().send(Request("requestNotificationPermission")) { result in Task { @MainActor in
             switch result {
             case .success(let value):
-                self.snapshot = value
-                self.connected = true
-                self.connectionError = nil
+                guard self.acceptAgent(value) else { return }
                 self.notifications()
             case .failure(let failure):
                 if automatic && attempt == 3 && !self.autoReregistered && self.service.status == .enabled {

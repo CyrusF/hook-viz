@@ -89,7 +89,7 @@ public enum FileAccess {
         errno = code
         throw posix("设置文件锁", path)
     }
-    public static func writePrivileged(_ path: String, data: Data, unlockFirst: Bool, lockAfter: Bool, createOnly: Bool, lockSystemAndParent: Bool = false) throws {
+    public static func writePrivileged(_ path: String, data: Data, unlockFirst: Bool, lockAfter: Bool, createOnly: Bool, lockSystemAndParent: Bool = false, enrollment: Source? = nil) throws {
         let staged = FileManager.default.temporaryDirectory.appendingPathComponent("hookviz-stage-" + UUID().uuidString)
         let fd = open(staged.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else { throw posix("创建暂存文件", staged.path) }
@@ -175,7 +175,9 @@ public enum FileAccess {
             ].joined(separator: "\n")
         }
         let prompt = "Hook Viz 需要管理员权限以更新并保护系统配置文件：\(path)"
-        try privilegedRunner(script, prompt)
+        if let enrollment {
+            try DaemonLauncher.authorize(enrollment, script: script, prompt: prompt)
+        } else { try privilegedRunner(script, prompt) }
     }
     public static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -215,14 +217,18 @@ public enum FileAccess {
         if !FileManager.default.fileExists(atPath: path) { return nil }
         return try Data(contentsOf: URL(fileURLWithPath: path))
     }
-    public static func replace(_ path: String, data: Data) throws {
+    public static func replace(_ path: String, data: Data, attributes: [FileAttributeKey: Any]? = nil) throws {
         let url = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let attributes = try FileManager.default.fileExists(atPath: path) ? FileManager.default.attributesOfItem(atPath: path) : [:]
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".hookviz-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try data.write(to: temporary)
-        if let permissions = attributes[.posixPermissions] { try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: temporary.path) }
+        if let attributes {
+            try FileManager.default.setAttributes(attributes, ofItemAtPath: temporary.path)
+        } else if FileManager.default.fileExists(atPath: path),
+                  let permissions = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] {
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: temporary.path)
+        }
         let fd = open(temporary.path, O_RDONLY)
         guard fd >= 0 else { throw posix("打开临时文件", temporary.path) }
         defer { close(fd) }

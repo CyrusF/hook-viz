@@ -22,7 +22,7 @@ bash scripts/package-releases.sh
 本地 ad-hoc 构建更新后，macOS 可能把通知发送方视为新版本。若测试通知没有出现，请在 App 设置中重新点击“请求通知权限”；正式 Developer ID 签名不会随每次构建改变身份。
 
 1. 将 App 放到稳定位置（建议 `/Applications`）。首次打开会注册后台服务，并依次请求 Hook Viz 与 Hook Viz Agent 的通知权限；若系统要求，仍需在“登录项与扩展”中允许后台运行。
-2. 应用自动读取**当前登录用户**的主目录；没有固定的 `/Users/demo` 路径。新状态默认开启新发现来源的文件级锁。
+2. 应用自动读取**当前登录用户**的主目录；没有固定的 `/Users/demo` 路径。新状态默认开启新发现且无需管理员授权的可写来源的文件级锁。
 3. 在设置中请求系统通知权限、添加项目目录或自定义配置文件。
 4. 每个配置来源可选择“关闭”“仅hook锁”或“文件级锁”。首次开启仅hook锁需要检查当前基线。
 5. 新增 Hook：导入 → 预览 → 加入待审核 → 查看并批准。导入不会执行命令，也不会在批准前写入生效配置。
@@ -48,19 +48,30 @@ Codex 的 `hooks.state` 信任元数据与 `hooks.managed_dir` 不作为事件�
 
 ## 保护行为
 
-- **文件级锁**：`uchg` 锁整份配置文件，包括其他设置。只解除本工具添加的锁；原有锁不接管。文件尚不存在时，开启锁会先创建有效的空白配置。
+- **文件级锁**：锁定整份配置，只解除本工具添加的锁。除下述系统文件外，文件被修改、删除或解锁后不会自动恢复或重新加锁。
+- **文件级锁 && 自动恢复**：仅适用于 `/etc/codex/requirements.toml`。文件被修改、删除或锁失效后，后台先备份仍存在的内容，再重置为仅含 `[features]` 下 `hooks = true` 的默认配置，最后重新加锁。
 - **仅hook锁**：检测新增、定义变化和明确关联的本地脚本变化，将相关条目移出生效配置，并推送通知用户审核。仅开启仅hook锁属于发现后处理，存在检测窗口。
-- 父目录事件监测配合每 5 秒核对；启动和唤醒时重新扫描。没有变化时跳过重复配置解析。
-- 新候选、已禁用定义持续保存。外部删除只记录，不自动重新启用。移除项目停止监测并解除本工具的锁，保留待审核和禁用定义，重新添加原项目可继续管理。
+- 后台监测父目录，对启用自动恢复的系统配置同时监听文件本身，配合每 5 秒核对；启动和唤醒时重新扫描。没有变化时跳过重复配置解析。
+- 新候选、已禁用定义持续保存。未开启文件级锁时，外部删除只记录，不自动重新启用。移除项目停止监测并解除本工具的锁，保留待审核和禁用定义，重新添加原项目可继续管理。
 - 审批检查脚本最新哈希；审核期间再次变化，需要重新检查。复杂 shell 命令、动态路径、远程内容不自动推断；可手动关联本地文件。
 - 备份恢复需查看当前/备份内容并确认；非 Hook 设置恢复，现有 Hook 禁用，备份里的 Hook 进入待审核。
 - `uchg` 拒绝的写入不会提供新增内容，本工具不承诺通知每一次失败写入。无法阻止已在运行的 Hook、清除客户端内存配置，或管理未列出的来源。
+
+### 系统文件的自动恢复
+
+在 Codex 的系统全局配置上选择“文件级锁 && 自动恢复”，一次管理员授权即可加锁并安装按需启动的 root LaunchDaemon。旧版已锁定此文件时，点击同一选项即可补授权，无需先解锁。其他路径的同名文件只支持普通文件锁。
+
+`HookAgent` 在用户登录期间负责监测、备份和审计。系统修复服务只执行授权时保存的恢复操作，后台检查不会弹出密码框。系统级 `/etc/codex/requirements.toml` 及其父目录使用 `uchg` 和 `schg`。如果系统拒绝恢复，会在来源上显示错误，后续扫描继续重试。
+
+- 服务描述文件位于 `/Library/LaunchDaemons/dev.hookviz.repair.plist`，程序位于 `/Library/PrivilegedHelperTools/dev.hookviz.repair`。
+- 只有 root 可访问 `/private/var/db/dev.hookviz.repair/` 下的恢复记录。关闭该文件的保护会撤销授权并卸载服务。停止保护和离线恢复也会清理。
+- 查看服务注册信息可运行 `launchctl print system/dev.hookviz.repair`。在 Console.app 按 `dev.hookviz` 和 `operation_id` 关联后台与修复日志。
 
 ## 持久化与故障恢复
 
 数据目录：`~/Library/Application Support/HookViz/`。
 
-SQLite 使用 WAL 和 `synchronous=FULL`，保存来源、批准基线、脚本哈希、禁用/待审核定义、事件、备份、写入事务。写前检查原内容，备份并记录事务；解锁、原子替换、写后校验、恢复标志；状态与事务完成在同一 SQLite 事务中提交。重启会恢复未完成写入。遇到与外部修改冲突时停止恢复，不覆盖外部内容。
+SQLite 使用 WAL 和 `synchronous=FULL`，保存来源、批准基线、脚本哈希、禁用/待审核定义、事件、备份、写入事务。写前检查原内容，备份并记录事务；解锁、原子替换、写后校验、恢复标志；状态与事务完成在同一 SQLite 事务中提交。重启会恢复未完成写入。普通写入遇到外部修改冲突时停止恢复。文件级锁自动恢复中断时保留锁定基线，下次扫描重新核对文件。
 
 日志与备份保留 30 天（启动时和每日清理）；界面显示最近 500 条操作记录。每次操作贯穿 `operation_id`。系统日志可用 Console.app 查询 subsystem `dev.hookviz`。
 
@@ -91,7 +102,7 @@ Hook Viz 不执行客户端 Hook，因此执行统计只记录客户端或 Hook 
 'dist/Hook Viz.app/Contents/MacOS/hookctl' report-execution Codex PreToolUse 'command-or-hook-name'
 ```
 
-XPC 方法为 `perform(Data, withReply:)`，载荷是 Codable `Request` / `Snapshot`。支持 snapshot、scan、addProject、removeProject、addSource、configLock、reviewLock、import、approve、enable、disable、reject、associateScript、restore、reportExecution、stopProtection。失败返回明确错误及最新状态，不展示虚假的成功。
+XPC 方法为 `perform(Data, withReply:)`，载荷是 Codable `Request` / `Snapshot`。支持 snapshot、scan、addProject、removeProject、addSource、configLock、authorizeRepair、resetRequirements、reviewLock、import、approve、enable、disable、reject、associateScript、restore、reportExecution、stopProtection。失败返回明确错误及最新状态，不展示虚假的成功。
 
 ## 本机兼容检查
 

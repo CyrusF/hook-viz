@@ -16,7 +16,7 @@ case "$architecture" in
         ;;
 esac
 
-products=(HookViz HookAgent hookctl)
+products=(HookViz HookAgent HookDaemon hookctl)
 binary_dirs=()
 for triple in "${triples[@]}"; do
     scratch="$PWD/.build-$triple"
@@ -39,10 +39,12 @@ done
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/HookAgent-Info.plist "$agent/Contents/Info.plist"
 cp Resources/ThirdPartyNotices.txt "$app/Contents/Resources/"
+cp Resources/dev.hookviz.repair.plist "$app/Contents/Resources/"
 cp Resources/dev.hookviz.agent.plist "$app/Contents/Library/LaunchAgents/"
 swift scripts/make-icon.swift "$app/Contents/Resources"
 cp "$app/Contents/Resources/HookViz.icns" "$agent/Contents/Resources/"
 identity="${SIGNING_IDENTITY:--}"
+codesign --force --sign "$identity" --identifier dev.hookviz.repair --options runtime "$app/Contents/MacOS/HookDaemon"
 codesign --force --sign "$identity" --identifier dev.hookviz.hookctl --options runtime "$app/Contents/MacOS/hookctl"
 codesign --force --sign "$identity" --options runtime "$agent"
 codesign --force --sign "$identity" --options runtime "$app"
