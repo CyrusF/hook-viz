@@ -135,6 +135,9 @@ public struct AuditEvent: Codable, Identifiable {
     public var action: String
     public var sourceID: String?
     public var detail: String
+    public init(id: String = UUID().uuidString, operationID: String, date: Date = Date(), action: String, sourceID: String? = nil, detail: String) {
+        self.id = id; self.operationID = operationID; self.date = date; self.action = action; self.sourceID = sourceID; self.detail = detail
+    }
 }
 
 public struct HookExecution: Codable, Identifiable {

@@ -321,6 +321,9 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(try disk(s).isEmpty)
         XCTAssertTrue(engine.state.hooks.filter { $0.sourceID == s.id }.allSatisfy { $0.status == .disabled })
         XCTAssertFalse(try engine.store.backups().filter { $0.sourceID == s.id }.isEmpty)
+        let resetEvent = try XCTUnwrap(engine.store.events().first { $0.action == "resetRequirements" })
+        XCTAssertEqual(resetEvent.sourceID, s.id)
+        XCTAssertEqual(resetEvent.detail, "操作完成")
 
         let other = try source(name: "settings.json", product: .claude)
         XCTAssertNotNil(try engine.perform(Request("resetRequirements", id: other.id)).error)

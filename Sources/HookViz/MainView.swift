@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 import HookCore
 import ServiceManagement
 
@@ -12,6 +13,26 @@ struct Confirmation: Identifiable {
     let id = UUID(); var title: String; var detail: String; var action: () -> Void
 }
 
+private struct FileResetChartEntry: Identifiable {
+    let start: Date
+    let kind: String
+    let count: Int
+    var id: String { "\(start.timeIntervalSince1970)-\(kind)" }
+}
+
+private enum HistoryChartRange: String, CaseIterable, Identifiable {
+    case twentyFourHours = "24hr"
+    case sevenDays = "7d"
+    case thirtyDays = "30d"
+    var id: String { rawValue }
+}
+
+private struct ExecutionChartEntry: Identifiable {
+    let start: Date
+    let count: Int
+    var id: Date { start }
+}
+
 struct MainView: View {
     @ObservedObject var model: AppModel
     @State private var selectedHook: Hook?
@@ -19,6 +40,7 @@ struct MainView: View {
     @State private var confirmation: Confirmation?
     @State private var sourceFilter: String?
     @State private var selectedBackup: Backup?
+    @State private var fileResetChartRange: HistoryChartRange = .twentyFourHours
     private let pages = [("总览","square.grid.2x2"),("Trae","sparkles"),("Codex","terminal"),("Claude","asterisk"),("待审核","tray"),("变更记录","clock.arrow.circlepath"),("设置","slider.horizontal.3")]
     var body: some View {
         HStack(spacing: 0) {
@@ -306,7 +328,27 @@ struct MainView: View {
     }
     private var history: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionTitle("Hook 执行统计", detail: "由客户端或 Hook 主动上报 · 保留 30 天")
+            sectionTitle("Hook 执行统计", detail: "最近 24 小时 · 由客户端或 Hook 主动上报")
+            Chart(executionChartEntries) { entry in
+                BarMark(
+                    x: .value("时间", entry.start),
+                    y: .value("执行次数", entry.count)
+                )
+                .foregroundStyle(Color.accentGreen)
+            }
+            .chartYScale(domain: 0...executionChartUpperBound)
+            .chartYAxis(.hidden)
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .hour, count: 6)) { _ in
+                    AxisGridLine().foregroundStyle(Color.gray.opacity(0.10))
+                    AxisValueLabel(format: .dateTime.hour())
+                }
+            }
+            .frame(height: 92)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            .card()
             HStack(spacing: 15) {
                 metric("今日执行", value: executionsToday, icon: "bolt.fill", color: .accentGreen)
                 metric("近 7 天", value: executionsThisWeek, icon: "calendar", color: .accentGreen)
@@ -326,6 +368,64 @@ struct MainView: View {
                     }.padding(16).card()
                 }
             }
+            sectionTitle("文件重置历史", detail: "最近 500 条操作记录 · 最多保留 30 天")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Spacer()
+                    Picker("统计范围", selection: $fileResetChartRange) {
+                        ForEach(HistoryChartRange.allCases) { range in Text(range.rawValue).tag(range) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 178)
+                }
+                ZStack {
+                    Chart(fileResetChartEntries) { entry in
+                        BarMark(
+                            x: .value("时间", entry.start),
+                            y: .value("次数", entry.count)
+                        )
+                        .foregroundStyle(by: .value("类型", entry.kind))
+                    }
+                    .chartForegroundStyleScale([
+                        "手动重置": Color.accentGreen,
+                        "自动恢复": Color.orange
+                    ])
+                    .chartLegend(position: .top, alignment: .leading, spacing: 14)
+                    .chartXAxis {
+                        switch fileResetChartRange {
+                        case .twentyFourHours:
+                            AxisMarks(values: .stride(by: .hour, count: 6)) { _ in
+                                AxisGridLine().foregroundStyle(Color.gray.opacity(0.12))
+                                AxisValueLabel(format: .dateTime.hour())
+                            }
+                        case .sevenDays:
+                            AxisMarks(values: .stride(by: .day, count: 1)) { _ in
+                                AxisGridLine().foregroundStyle(Color.gray.opacity(0.12))
+                                AxisValueLabel(format: .dateTime.weekday(.abbreviated))
+                            }
+                        case .thirtyDays:
+                            AxisMarks(values: .stride(by: .day, count: 7)) { _ in
+                                AxisGridLine().foregroundStyle(Color.gray.opacity(0.12))
+                                AxisValueLabel(format: .dateTime.month().day())
+                            }
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading) { _ in
+                            AxisGridLine().foregroundStyle(Color.gray.opacity(0.12))
+                            AxisValueLabel()
+                        }
+                    }
+                    if fileResetEvents.isEmpty {
+                        Text("暂无文件重置记录").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: 170)
+            }
+            .padding(16)
+            .card()
             sectionTitle("操作记录", detail: "保留 30 天 · 最近 500 条")
             if model.snapshot.events.isEmpty { emptyState("还没有操作记录", detail: "启停、锁定、变更与审批都将记录在这里。") }
             ForEach(model.snapshot.events.prefix(100)) { event in
@@ -355,6 +455,48 @@ struct MainView: View {
     private var executionGroups: [(key: String, value: (count: Int, latest: HookExecution))] {
         let groups = Dictionary(grouping: model.snapshot.executions) { $0.app + " · " + $0.event }
         return groups.compactMap { key, values in values.first.map { (key, (values.count, $0)) } }.sorted { $0.value.count > $1.value.count }
+    }
+    private var executionChartEntries: [ExecutionChartEntry] {
+        let calendar = Calendar.current
+        let currentBucket = calendar.dateInterval(of: .hour, for: Date())?.start ?? Date()
+        let firstBucket = calendar.date(byAdding: .hour, value: -23, to: currentBucket) ?? currentBucket
+        let grouped = Dictionary(grouping: model.snapshot.executions) { execution in
+            calendar.dateInterval(of: .hour, for: execution.date)?.start ?? execution.date
+        }
+        return (0..<24).map { offset in
+            let start = calendar.date(byAdding: .hour, value: offset, to: firstBucket) ?? firstBucket
+            return ExecutionChartEntry(start: start, count: grouped[start]?.count ?? 0)
+        }
+    }
+    private var executionChartUpperBound: Int {
+        max(1, executionChartEntries.map(\.count).max() ?? 0)
+    }
+    private var fileResetEvents: [(event: AuditEvent, kind: String)] {
+        model.snapshot.events.compactMap { event in
+            switch event.action {
+            case "resetRequirements": return (event, "手动重置")
+            case "自动恢复文件级锁": return (event, "自动恢复")
+            default: return nil
+            }
+        }
+    }
+    private var fileResetChartEntries: [FileResetChartEntry] {
+        let calendar = Calendar.current
+        let unit: Calendar.Component = fileResetChartRange == .twentyFourHours ? .hour : .day
+        let bucketCount = fileResetChartRange == .twentyFourHours ? 24 : fileResetChartRange == .sevenDays ? 7 : 30
+        let currentBucket = calendar.dateInterval(of: unit, for: Date())?.start ?? Date()
+        let firstBucket = calendar.date(byAdding: unit, value: -(bucketCount - 1), to: currentBucket) ?? currentBucket
+        let grouped = Dictionary(grouping: fileResetEvents) { item in
+            calendar.dateInterval(of: unit, for: item.event.date)?.start ?? item.event.date
+        }
+        return (0..<bucketCount).flatMap { offset -> [FileResetChartEntry] in
+            let start = calendar.date(byAdding: unit, value: offset, to: firstBucket) ?? firstBucket
+            let events = grouped[start] ?? []
+            return [
+                FileResetChartEntry(start: start, kind: "手动重置", count: events.filter { $0.kind == "手动重置" }.count),
+                FileResetChartEntry(start: start, kind: "自动恢复", count: events.filter { $0.kind == "自动恢复" }.count)
+            ]
+        }
     }
     private var settings: some View {
         VStack(alignment: .leading, spacing: 22) {

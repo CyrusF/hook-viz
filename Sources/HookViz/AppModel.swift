@@ -203,6 +203,21 @@ import HookCore
             var hook = Hook(sourceID: source.id, event: event, group: ["matcher": .string(event == "PreToolUse" ? "Bash" : "*")], handler: .object(["type": .string("command"), "command": .string(command)]))
             hook.status = status; hook.reason = status == .pending ? "关联脚本内容变化" : nil; snapshot.state.hooks.append(hook)
         }
+        snapshot.executions = [1, 2, 2, 6, 9, 14, 21, 30, 52, 86, 120, 240, 480].enumerated().map { index, hours in
+            HookExecution(
+                date: Date().addingTimeInterval(-Double(hours) * 3600),
+                app: index.isMultiple(of: 2) ? "Codex" : "Claude",
+                event: index.isMultiple(of: 3) ? "SessionStart" : "PostToolUse",
+                command: index.isMultiple(of: 2) ? "bash ~/Scripts/check_workspace.sh" : "python3 ./scripts/format_changed.py"
+            )
+        }
+        snapshot.events = [
+            AuditEvent(operationID: UUID().uuidString, date: Date().addingTimeInterval(-13 * 86400), action: "自动恢复文件级锁", sourceID: a.id, detail: "已重置为内置默认配置并重新锁定"),
+            AuditEvent(operationID: UUID().uuidString, date: Date().addingTimeInterval(-7 * 86400), action: "resetRequirements", sourceID: a.id, detail: "操作完成"),
+            AuditEvent(operationID: UUID().uuidString, date: Date().addingTimeInterval(-3 * 86400), action: "自动恢复文件级锁", sourceID: a.id, detail: "已重置为内置默认配置并重新锁定"),
+            AuditEvent(operationID: UUID().uuidString, date: Date().addingTimeInterval(-86400), action: "自动恢复文件级锁", sourceID: a.id, detail: "已重置为内置默认配置并重新锁定"),
+            AuditEvent(operationID: UUID().uuidString, action: "resetRequirements", sourceID: a.id, detail: "操作完成")
+        ]
         snapshot.state.lastScan = Date()
     }
 }
